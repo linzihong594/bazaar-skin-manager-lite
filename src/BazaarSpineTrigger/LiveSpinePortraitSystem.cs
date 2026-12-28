@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
+using System.Threading;
 using HarmonyLib;
 using Spine;
 using Spine.Unity;
@@ -53,14 +54,16 @@ namespace BazaarSpineTrigger
         internal static readonly List<LiveSpinePortraitDriver> ActiveDrivers =
             new List<LiveSpinePortraitDriver>();
 
-        // Plan B: Offscreen orthographic Camera -> 768x768 ARGB32 RenderTexture ->
+        // Plan B: Offscreen orthographic Camera -> 512x512 ARGB32 RenderTexture ->
         // geometric open-top rounded-arch Mesh attached to host PortraitSprite.
         // Completely immune to URP 3D SpriteMask/Stencil conflicts across all hero boards.
         // IMPORTANT: The Bazaar's default URP renderer (UniversalRenderer-PC-Overlay)
         // has m_OpaqueLayerMask = m_TransparentLayerMask = 0x0F37 (layers 0,1,2,4,5,8,9,10,11).
         // Layer 31 is EXCLUDED by URP! Layer 4 (Water) is included in 0x0F37 and 0xFFFFFFFF
         // across all quality presets and unused by tabletop board objects (and stage is at y=-4000).
-        private const int RenderTextureSize = 768;
+        private const int RenderTextureSize = 512;
+        private const float TargetFrameInterval = 1f / 30f;
+        private const float MaxAccumulatedDelta = 0.25f;
         private const int OffscreenLayer = 4;
         private const float StageViewSize = 4.0f;
         private const float RefCanvasSize = 1024f;
@@ -89,6 +92,7 @@ namespace BazaarSpineTrigger
         private GameObject _spineGo;
         private SkeletonAnimation _skelAnim;
         private MeshRenderer _spineRenderer;
+        private MeshFilter _spineMeshFilter;
 
         // On-board display quad (open-top rounded-bottom geometry)
         private GameObject _displayGo;
@@ -100,6 +104,9 @@ namespace BazaarSpineTrigger
         private string _resolvedAnimName;
         private bool _pausedBySwap;
         private bool _hostHidden;
+        private bool _wasRendering;
+        private bool _forceRenderNextFrame;
+        private float _renderAccumDt;
         private int _lastSortingLayerId = int.MinValue;
         private int _lastSortingOrder = int.MinValue;
         private float _diagLogAt = -1f;
@@ -172,7 +179,7 @@ namespace BazaarSpineTrigger
                 float bw = Math.Max(0.01f, sb.size.x);
                 float bh = Math.Max(0.01f, sb.size.y);
 
-                // 1. Allocate 768x768 transparent RenderTexture (~2.3 MB VRAM, crisp 2-3x supersampling)
+                // 1. Allocate 512x512 transparent RenderTexture (~1.0 MB VRAM, 56% lower fill/VRAM than 768)
                 _renderTexture = new RenderTexture(
                     RenderTextureSize,
                     RenderTextureSize,
@@ -186,7 +193,7 @@ namespace BazaarSpineTrigger
                 _renderTexture.filterMode = FilterMode.Bilinear;
                 _renderTexture.Create();
 
-                // 2. Build isolated offscreen stage far outside game world on dedicated layer 31
+                // 2. Build isolated offscreen stage far outside game world on dedicated layer 4
                 int slot = (_nextStageSlot++) % 32;
                 _stageGo = new GameObject("LivePortraitStage_" + prefix);
                 _stageGo.layer = OffscreenLayer;
@@ -195,6 +202,7 @@ namespace BazaarSpineTrigger
                 _stageGo.transform.localScale = Vector3.one;
 
                 // 3. Orthographic offscreen camera covering exactly [-2, +2] x [-2, +2] (4x4)
+                //    Camera stays disabled and is rendered manually at 30fps in LateUpdate().
                 _camGo = new GameObject("LivePortraitCamera");
                 _camGo.layer = OffscreenLayer;
                 _camGo.transform.SetParent(_stageGo.transform, false);
@@ -214,6 +222,7 @@ namespace BazaarSpineTrigger
                 _offscreenCam.allowHDR = false;
                 _offscreenCam.allowMSAA = false;
                 _offscreenCam.targetTexture = _renderTexture;
+                _offscreenCam.enabled = false;
                 ConfigureUrpCameraData(_camGo);
 
                 // 4. Real-time Spine 4.2 SkeletonAnimation on the offscreen stage (no SpriteMask/Stencil)
@@ -230,6 +239,8 @@ namespace BazaarSpineTrigger
                 }
 
                 _skelAnim.pmaVertexColors = true;
+                _skelAnim.clearStateOnDisable = false;
+                _skelAnim.UpdateTiming = UpdateTiming.ManualUpdate;
                 _skelAnim.updateWhenInvisible = UpdateMode.FullUpdate;
                 _skelAnim.UpdateMode = UpdateMode.FullUpdate;
                 _skelAnim.maskInteraction = SpriteMaskInteraction.None;
@@ -241,7 +252,10 @@ namespace BazaarSpineTrigger
                     return false;
                 }
 
+                // Disable Unity per-frame Update/LateUpdate on SkeletonAnimation; we step manually at 30fps.
+                _skelAnim.enabled = false;
                 _spineRenderer = _spineGo.GetComponent<MeshRenderer>();
+                _spineMeshFilter = _spineGo.GetComponent<MeshFilter>();
                 RebuildHiddenSlots();
                 _skelAnim.UpdateLocal += OnSkeletonUpdateLocal;
 
@@ -254,10 +268,10 @@ namespace BazaarSpineTrigger
                 ApplyPlacement();
 
                 // Evaluate frame 0 & render immediately so RenderTexture has valid pixels before frame 1
-                _skelAnim.Update(0f);
-                _skelAnim.LateUpdate();
-                ExpandOffscreenMeshBounds();
-                _offscreenCam.Render();
+                _renderAccumDt = 0f;
+                _forceRenderNextFrame = false;
+                _wasRendering = true;
+                StepAndRender(0f);
 
                 // 5. Build geometric open-top rounded-bottom display mesh on host PortraitSprite
                 _displayMesh = BuildOpenTopQuadMesh(bw, bh);
@@ -373,6 +387,9 @@ namespace BazaarSpineTrigger
                 }
             }
             ApplyPlacement();
+            _renderAccumDt = 0f;
+            _forceRenderNextFrame = false;
+            StepAndRender(0f);
         }
 
         private void RebuildHiddenSlots()
@@ -443,14 +460,37 @@ namespace BazaarSpineTrigger
             _spineGo.transform.localScale = new Vector3(s, s, 1f);
         }
 
+        private void StepAndRender(float dt)
+        {
+            if (_skelAnim == null || !_skelAnim.valid || _offscreenCam == null || _renderTexture == null)
+            {
+                return;
+            }
+            if (!_renderTexture.IsCreated())
+            {
+                _renderTexture.Create();
+            }
+            if (_spineRenderer != null && !_spineRenderer.enabled)
+            {
+                _spineRenderer.enabled = true;
+            }
+            _skelAnim.Update(dt);
+            _skelAnim.LateUpdate();
+            ExpandOffscreenMeshBounds();
+            _offscreenCam.Render();
+        }
+
         private void ExpandOffscreenMeshBounds()
         {
             if (_spineGo == null)
             {
                 return;
             }
-            MeshFilter mf = _spineGo.GetComponent<MeshFilter>();
-            Mesh mesh = mf != null ? mf.sharedMesh : null;
+            if (_spineMeshFilter == null)
+            {
+                _spineMeshFilter = _spineGo.GetComponent<MeshFilter>();
+            }
+            Mesh mesh = _spineMeshFilter != null ? _spineMeshFilter.sharedMesh : null;
             if (mesh == null)
             {
                 return;
@@ -535,8 +575,13 @@ namespace BazaarSpineTrigger
                 if (!_pausedBySwap)
                 {
                     _pausedBySwap = true;
+                    _wasRendering = false;
+                    _renderAccumDt = 0f;
                     _displayGo.SetActive(false);
-                    _offscreenCam.enabled = false;
+                    if (_offscreenCam.enabled)
+                    {
+                        _offscreenCam.enabled = false;
+                    }
                     RestoreHostSprite();
                 }
                 return;
@@ -546,6 +591,13 @@ namespace BazaarSpineTrigger
                 _pausedBySwap = false;
                 _displayGo.SetActive(true);
                 HideHostSprite();
+                _forceRenderNextFrame = true;
+                _renderAccumDt = 0f;
+            }
+
+            if (_offscreenCam.enabled)
+            {
+                _offscreenCam.enabled = false;
             }
 
             bool shouldRender = _hostSr.enabled && _hostSr.gameObject.activeInHierarchy;
@@ -553,14 +605,43 @@ namespace BazaarSpineTrigger
             {
                 _displayRenderer.enabled = shouldRender;
             }
-            if (_offscreenCam.enabled != shouldRender)
-            {
-                _offscreenCam.enabled = shouldRender;
-            }
 
             if (shouldRender)
             {
-                ExpandOffscreenMeshBounds();
+                if (!_wasRendering)
+                {
+                    _wasRendering = true;
+                    _forceRenderNextFrame = true;
+                }
+                float dt = Time.deltaTime;
+                if (dt < 0f)
+                {
+                    dt = 0f;
+                }
+                else if (dt > MaxAccumulatedDelta)
+                {
+                    dt = MaxAccumulatedDelta;
+                }
+                _renderAccumDt += dt;
+                bool needRender = _forceRenderNextFrame ||
+                    _renderAccumDt >= TargetFrameInterval ||
+                    !_renderTexture.IsCreated();
+                if (needRender)
+                {
+                    float stepDt = _renderAccumDt;
+                    if (stepDt > MaxAccumulatedDelta)
+                    {
+                        stepDt = MaxAccumulatedDelta;
+                    }
+                    _renderAccumDt = 0f;
+                    _forceRenderNextFrame = false;
+                    StepAndRender(stepDt);
+                }
+            }
+            else
+            {
+                _wasRendering = false;
+                _renderAccumDt = 0f;
             }
 
             SyncSorting(false);
@@ -589,15 +670,16 @@ namespace BazaarSpineTrigger
             }
             try
             {
-                MeshFilter skelMf = _spineGo != null ? _spineGo.GetComponent<MeshFilter>() : null;
-                int skelVerts = (skelMf != null && skelMf.sharedMesh != null) ? skelMf.sharedMesh.vertexCount : -1;
+                int skelVerts = (_spineMeshFilter != null && _spineMeshFilter.sharedMesh != null)
+                    ? _spineMeshFilter.sharedMesh.vertexCount
+                    : -1;
                 Plugin.Log.LogInfo(string.Format(
                     CultureInfo.InvariantCulture,
-                    "LiveSpinePortrait PlanB snapshot {0}: camEn={1} rtCreated={2} skelVerts={3} " +
+                    "LiveSpinePortrait PlanB snapshot {0}: manualFps=30 rtSize={1} rtCreated={2} skelVerts={3} " +
                     "dispEn={4} layer=(h:{5},d:{6},off:{7}) sort=(h:{8},d:{9}) " +
                     "dispShader={10} paused={11} hostEn={12}",
                     _prefix,
-                    _offscreenCam != null && _offscreenCam.enabled,
+                    RenderTextureSize,
                     _renderTexture != null && _renderTexture.IsCreated(),
                     skelVerts,
                     _displayRenderer != null && _displayRenderer.enabled,
@@ -646,7 +728,11 @@ namespace BazaarSpineTrigger
                 _renderTexture = null;
             }
             _spineRenderer = null;
+            _spineMeshFilter = null;
             _displayRenderer = null;
+            _wasRendering = false;
+            _forceRenderNextFrame = false;
+            _renderAccumDt = 0f;
 
             if (_displayGo != null)
             {
@@ -826,15 +912,256 @@ namespace BazaarSpineTrigger
 
     internal static class LiveSpinePortraitHelper
     {
+        private sealed class PreloadedLiveFiles
+        {
+            public string AtlasPath;
+            public string JsonPath;
+            public DateTime AtlasWriteUtc;
+            public DateTime JsonWriteUtc;
+            public string AtlasContent;
+            public string JsonContent;
+            public List<string> PageFiles;
+            public List<DateTime> PageWriteUtcs;
+            public List<byte[]> PageBytes;
+        }
+
         private const int MaxCachedLiveAssets = 4;
+        private const int MaxPreloadedDirs = 8;
+        private const long MaxPreloadTextBytes = 16L * 1024L * 1024L;
+        private const long MaxPreloadPngBytes = 32L * 1024L * 1024L;
         private const float LiveDataScale = 0.01f;
 
         private static readonly Dictionary<string, LiveSpinePortraitAsset> CachedAssets =
             new Dictionary<string, LiveSpinePortraitAsset>(StringComparer.OrdinalIgnoreCase);
         private static readonly HashSet<string> LoggedWarnings =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object PreloadSync = new object();
+        private static readonly Dictionary<string, PreloadedLiveFiles> PreloadedFiles =
+            new Dictionary<string, PreloadedLiveFiles>(StringComparer.OrdinalIgnoreCase);
 
         private static Material _cachedGameSpineMaterial;
+
+        internal static bool HasCachedSpineMaterial
+        {
+            get { return _cachedGameSpineMaterial != null && _cachedGameSpineMaterial.shader != null; }
+        }
+
+        public static void PreheatAsync()
+        {
+            List<string> dirs = TriggerConfig.GetAllLivePortraitSkelDirs();
+            if (dirs == null || dirs.Count == 0)
+            {
+                return;
+            }
+            List<string> toPreload = new List<string>(dirs.Count);
+            for (int i = 0; i < dirs.Count; i++)
+            {
+                string d = dirs[i];
+                if (string.IsNullOrEmpty(d))
+                {
+                    continue;
+                }
+                string key = d.Trim().ToLowerInvariant();
+                LiveSpinePortraitAsset cached;
+                if (CachedAssets.TryGetValue(key, out cached) && cached != null && cached.IsAlive())
+                {
+                    continue;
+                }
+                toPreload.Add(d);
+            }
+            if (toPreload.Count == 0)
+            {
+                return;
+            }
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                int loaded = 0;
+                for (int i = 0; i < toPreload.Count && loaded < MaxPreloadedDirs; i++)
+                {
+                    string skelDir = toPreload[i];
+                    if (string.IsNullOrEmpty(skelDir))
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        if (!Directory.Exists(skelDir))
+                        {
+                            continue;
+                        }
+                        string atlasPath = FindFirstFile(skelDir, "skeleton.atlas", "*.atlas", "*.atlas.txt");
+                        string jsonPath = FindFirstFile(skelDir, "skeleton.json", "*.json");
+                        if (string.IsNullOrEmpty(atlasPath) || string.IsNullOrEmpty(jsonPath))
+                        {
+                            continue;
+                        }
+                        FileInfo atlasFi = new FileInfo(atlasPath);
+                        FileInfo jsonFi = new FileInfo(jsonPath);
+                        if (!atlasFi.Exists || !jsonFi.Exists ||
+                            atlasFi.Length <= 0 || atlasFi.Length > MaxPreloadTextBytes ||
+                            jsonFi.Length <= 0 || jsonFi.Length > MaxPreloadTextBytes)
+                        {
+                            continue;
+                        }
+                        DateTime atlasWriteUtc = atlasFi.LastWriteTimeUtc;
+                        DateTime jsonWriteUtc = jsonFi.LastWriteTimeUtc;
+                        string cacheKey = skelDir.Trim().ToLowerInvariant();
+                        lock (PreloadSync)
+                        {
+                            PreloadedLiveFiles existing;
+                            if (PreloadedFiles.TryGetValue(cacheKey, out existing) &&
+                                existing != null &&
+                                existing.JsonWriteUtc == jsonWriteUtc &&
+                                existing.AtlasWriteUtc == atlasWriteUtc &&
+                                existing.JsonContent != null &&
+                                existing.AtlasContent != null &&
+                                existing.PageBytes != null &&
+                                existing.PageBytes.Count > 0)
+                            {
+                                loaded++;
+                                continue;
+                            }
+                        }
+
+                        string atlasContent = File.ReadAllText(atlasPath);
+                        List<string> pageFiles = ParseAtlasPageFiles(atlasContent, skelDir);
+                        if (pageFiles.Count == 0)
+                        {
+                            continue;
+                        }
+                        List<DateTime> pageWriteUtcs = new List<DateTime>(pageFiles.Count);
+                        List<byte[]> pageBytes = new List<byte[]>(pageFiles.Count);
+                        bool pagesOk = true;
+                        for (int p = 0; p < pageFiles.Count; p++)
+                        {
+                            FileInfo pngFi = new FileInfo(pageFiles[p]);
+                            if (!pngFi.Exists || pngFi.Length <= 0 || pngFi.Length > MaxPreloadPngBytes)
+                            {
+                                pagesOk = false;
+                                break;
+                            }
+                            pageWriteUtcs.Add(pngFi.LastWriteTimeUtc);
+                            pageBytes.Add(File.ReadAllBytes(pageFiles[p]));
+                        }
+                        if (!pagesOk)
+                        {
+                            continue;
+                        }
+
+                        string jsonContent = File.ReadAllText(jsonPath);
+                        PreloadedLiveFiles entry = new PreloadedLiveFiles();
+                        entry.AtlasPath = atlasPath;
+                        entry.JsonPath = jsonPath;
+                        entry.AtlasWriteUtc = atlasWriteUtc;
+                        entry.JsonWriteUtc = jsonWriteUtc;
+                        entry.AtlasContent = atlasContent;
+                        entry.JsonContent = jsonContent;
+                        entry.PageFiles = pageFiles;
+                        entry.PageWriteUtcs = pageWriteUtcs;
+                        entry.PageBytes = pageBytes;
+
+                        lock (PreloadSync)
+                        {
+                            if (PreloadedFiles.Count >= MaxPreloadedDirs &&
+                                !PreloadedFiles.ContainsKey(cacheKey))
+                            {
+                                break;
+                            }
+                            PreloadedFiles[cacheKey] = entry;
+                        }
+                        loaded++;
+                    }
+                    catch
+                    {
+                    }
+                }
+            });
+        }
+
+        private static PreloadedLiveFiles TryConsumePreloadedFiles(
+            string cacheKey,
+            string atlasPath,
+            string jsonPath,
+            DateTime expectedJsonWriteUtc)
+        {
+            PreloadedLiveFiles entry;
+            lock (PreloadSync)
+            {
+                if (!PreloadedFiles.TryGetValue(cacheKey, out entry))
+                {
+                    return null;
+                }
+                PreloadedFiles.Remove(cacheKey);
+            }
+            if (entry == null ||
+                string.IsNullOrEmpty(entry.AtlasContent) ||
+                string.IsNullOrEmpty(entry.JsonContent) ||
+                entry.PageFiles == null ||
+                entry.PageBytes == null ||
+                entry.PageWriteUtcs == null ||
+                entry.PageFiles.Count == 0 ||
+                entry.PageFiles.Count != entry.PageBytes.Count ||
+                entry.PageFiles.Count != entry.PageWriteUtcs.Count ||
+                entry.JsonWriteUtc != expectedJsonWriteUtc ||
+                !string.Equals(entry.AtlasPath, atlasPath, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(entry.JsonPath, jsonPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+            try
+            {
+                if (File.GetLastWriteTimeUtc(atlasPath) != entry.AtlasWriteUtc)
+                {
+                    return null;
+                }
+                for (int i = 0; i < entry.PageFiles.Count; i++)
+                {
+                    if (entry.PageBytes[i] == null ||
+                        !File.Exists(entry.PageFiles[i]) ||
+                        File.GetLastWriteTimeUtc(entry.PageFiles[i]) != entry.PageWriteUtcs[i])
+                    {
+                        return null;
+                    }
+                }
+                return entry;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        internal static bool TryCaptureMaterialFromScene()
+        {
+            if (HasCachedSpineMaterial)
+            {
+                return true;
+            }
+            try
+            {
+                UnityEngine.Object[] renderers = UnityObjectHelper.FindSceneObjects(typeof(SkeletonRenderer));
+                if (renderers != null)
+                {
+                    for (int i = 0; i < renderers.Length; i++)
+                    {
+                        Component skel = renderers[i] as Component;
+                        if (skel == null)
+                        {
+                            continue;
+                        }
+                        TryCaptureMaterialFromSkeleton(skel);
+                        if (HasCachedSpineMaterial)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return HasCachedSpineMaterial;
+        }
 
         internal static void TryCaptureMaterialFromSkeleton(Component skeleton)
         {
@@ -1029,6 +1356,11 @@ namespace BazaarSpineTrigger
             }
             CachedAssets.Clear();
 
+            lock (PreloadSync)
+            {
+                PreloadedFiles.Clear();
+            }
+
             if (_cachedGameSpineMaterial != null)
             {
                 UnityEngine.Object.Destroy(_cachedGameSpineMaterial);
@@ -1092,8 +1424,17 @@ namespace BazaarSpineTrigger
             List<UnityEngine.Object> owned = new List<UnityEngine.Object>();
             try
             {
-                string atlasContent = File.ReadAllText(atlasPath);
-                List<string> pageFiles = ParseAtlasPageFiles(atlasContent, rule.SkelDir);
+                PreloadedLiveFiles preloaded = TryConsumePreloadedFiles(
+                    cacheKey,
+                    atlasPath,
+                    jsonPath,
+                    writeUtc);
+                bool fromPreheat = preloaded != null;
+
+                string atlasContent = fromPreheat ? preloaded.AtlasContent : File.ReadAllText(atlasPath);
+                List<string> pageFiles = fromPreheat
+                    ? preloaded.PageFiles
+                    : ParseAtlasPageFiles(atlasContent, rule.SkelDir);
                 if (pageFiles.Count == 0)
                 {
                     if (Plugin.Log != null)
@@ -1108,7 +1449,7 @@ namespace BazaarSpineTrigger
                 for (int i = 0; i < pageFiles.Count; i++)
                 {
                     string pngPath = pageFiles[i];
-                    byte[] pngBytes = File.ReadAllBytes(pngPath);
+                    byte[] pngBytes = fromPreheat ? preloaded.PageBytes[i] : File.ReadAllBytes(pngPath);
                     Texture2D tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
                     tex.name = Path.GetFileNameWithoutExtension(pngPath);
                     if (!SpineAnimationHelper.LoadImageIntoTexture(tex, pngBytes, true))
@@ -1169,7 +1510,7 @@ namespace BazaarSpineTrigger
                     }
                 }
 
-                string skelJson = File.ReadAllText(jsonPath);
+                string skelJson = fromPreheat ? preloaded.JsonContent : File.ReadAllText(jsonPath);
                 TextAsset skelTextAsset = new TextAsset(skelJson);
                 skelTextAsset.name = Path.GetFileName(jsonPath);
                 SpineAnimationHelper.KeepAlive(skelTextAsset);
@@ -1206,7 +1547,7 @@ namespace BazaarSpineTrigger
                     SkeletonData sd = sda.GetSkeletonData(true);
                     Plugin.Log.LogInfo(string.Format(
                         CultureInfo.InvariantCulture,
-                        "Loaded LiveSpinePortrait asset for {0}: pages={1} ({2}x{3}), bones={4}, slots={5}, anims={6}, shader={7}",
+                        "Loaded LiveSpinePortrait asset for {0}: pages={1} ({2}x{3}), bones={4}, slots={5}, anims={6}, shader={7}, preheat={8}",
                         prefix,
                         textures.Length,
                         textures[0].width,
@@ -1214,7 +1555,8 @@ namespace BazaarSpineTrigger
                         sd != null ? sd.Bones.Count : 0,
                         sd != null ? sd.Slots.Count : 0,
                         sd != null ? sd.Animations.Count : 0,
-                        asset.PrimaryShader != null ? asset.PrimaryShader.name : "<null>"));
+                        asset.PrimaryShader != null ? asset.PrimaryShader.name : "<null>",
+                        fromPreheat));
                 }
                 return asset;
             }
@@ -1320,6 +1662,11 @@ namespace BazaarSpineTrigger
         private static Material CreateSpineTemplateMaterial(bool isPma)
         {
             Material result = null;
+
+            if (!HasCachedSpineMaterial)
+            {
+                TryCaptureMaterialFromScene();
+            }
 
             if (_cachedGameSpineMaterial != null && _cachedGameSpineMaterial.shader != null)
             {

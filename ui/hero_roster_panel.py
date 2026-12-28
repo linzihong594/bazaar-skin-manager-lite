@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from tkinter import messagebox
 
 import customtkinter as ctk
 
 from core.app_logging import translate_runtime_warning
 from core.lite_service import PackInfo
-from core.native_skins import is_default_adapter_id
+from core.native_skins import base_hero_adapter_id, is_default_adapter_id
 from core.paths import hero_avatar_path
 from ui.card_render import (
     render_hero_badge_avatar,
@@ -732,15 +733,53 @@ class HeroRosterPanelMixin:
         except Exception as err:
             messagebox.showerror("添加失败", translate_runtime_warning(str(err)), parent=self)
 
+    def _update_hero_summary_label(self) -> None:
+        total_bound_slots = 0
+        heroes_with_skin = 0
+        for opt in self.hero_options:
+            hero_slots = self.service.list_hero_skin_slots(opt.adapter_id)
+            hero_has_any = False
+            for slot in hero_slots:
+                if self._assigned_pack_for_adapter(slot.adapter_id) is not None:
+                    total_bound_slots += 1
+                    hero_has_any = True
+            if hero_has_any:
+                heroes_with_skin += 1
+        if total_bound_slots > heroes_with_skin:
+            self.hero_summary_label.configure(
+                text=f"{total_bound_slots} 槽 · {heroes_with_skin}/{len(self.hero_options)} 英雄"
+            )
+        else:
+            self.hero_summary_label.configure(
+                text=f"{heroes_with_skin} / {len(self.hero_options)}"
+            )
+
+    def _refresh_hero_slots_for_adapters(self, adapter_ids: set[str] | list[str] | tuple[str, ...]) -> None:
+        """Incrementally update only the hero cards affected by a slot binding change."""
+        base_ids: set[str] = set()
+        for aid in adapter_ids:
+            if aid:
+                base_ids.add(base_hero_adapter_id(aid))
+        for base_aid in base_ids:
+            hero_slots = self.service.list_hero_skin_slots(base_aid)
+            self._sync_hero_sub_slots(base_aid, hero_slots=hero_slots)
+            for slot in hero_slots:
+                if slot.adapter_id in self._hero_card_ui:
+                    pack = self._assigned_pack_for_adapter(slot.adapter_id)
+                    self._update_hero_card(slot.adapter_id, pack, animate=False)
+        self._update_hero_summary_label()
+
     def _remove_custom_skin_slot(self, adapter_id: str) -> None:
         if self.busy or is_default_adapter_id(adapter_id):
             return
         prev_pack = self._assigned_pack_for_adapter(adapter_id)
         self.service.remove_custom_skin_slot(adapter_id)
         self._reload_pack_assignments_in_place()
-        self._render_all_hero_slots()
-        self._sync_skin_grid(
-            highlight_pack_ids={prev_pack.pack_id} if prev_pack is not None else None
+        self._refresh_hero_slots_for_adapters({adapter_id})
+        affected_pids = {prev_pack.pack_id} if prev_pack is not None else set()
+        self._refresh_skin_tiles_in_place(
+            affected_pids,
+            highlight_pack_ids=affected_pids or None,
         )
         self._update_buttons()
         self.status_label.configure(
@@ -749,9 +788,40 @@ class HeroRosterPanelMixin:
         )
 
     def _reload_pack_assignments_in_place(self) -> None:
-        """Refresh assigned_adapter_ids on in-memory PackInfo list from service settings."""
-        fresh = {p.pack_id: p for p in self.service.list_packs()}
-        self.packs = [fresh.get(p.pack_id, p) for p in self.packs if p.pack_id in fresh]
+        """Refresh assigned_adapter_ids on in-memory PackInfo list from service settings without disk I/O."""
+        enabled_by_pack: dict[str, list[str]] = {}
+        for aid, pid in self.service.enabled_slot_assignments():
+            enabled_by_pack.setdefault(pid, []).append(aid)
+        updated: list[PackInfo] = []
+        for p in self.packs:
+            aids = enabled_by_pack.get(p.pack_id, [])
+            assigned_ids = tuple(aids)
+            if assigned_ids == p.assigned_adapter_ids:
+                updated.append(p)
+                continue
+            first_rec = self.service._registry.find_by_id(aids[0]) if aids else None
+            assigned_slots_disp = tuple(
+                self.service.slot_display_name(aid) for aid in aids
+            )
+            updated.append(
+                replace(
+                    p,
+                    assigned_adapter_id=(
+                        first_rec.adapter_id
+                        if first_rec is not None
+                        else (aids[0] if aids else None)
+                    ),
+                    assigned_hero=first_rec.hero if first_rec is not None else None,
+                    assigned_hero_display=(
+                        self.service.hero_display_name(first_rec.hero)
+                        if first_rec is not None
+                        else None
+                    ),
+                    assigned_adapter_ids=assigned_ids,
+                    assigned_slots_display=assigned_slots_disp,
+                )
+            )
+        self.packs = updated
 
     def _update_hero_card(
         self,

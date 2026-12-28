@@ -69,25 +69,44 @@ namespace BazaarSpineTrigger
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         private static DateTime _lastWriteUtc = DateTime.MinValue;
+        private static long _lastFileLength = -1L;
+        private static string _lastRawContent;
         private static long _lastStatCheckTicks;
-        private static int _generation;
-        private static bool _loadedOnce;
+        private static volatile int _generation;
+        private static volatile bool _loadedOnce;
         private static bool _pvpPlayerOnly;
         private static bool _autoNormalizeScenes = true;
         private static bool _livePortraitEnabled = true;
         private static string _origDir = string.Empty;
 
-        private const long StatThrottleTicks = 300 * TimeSpan.TicksPerMillisecond;
+        private static FileSystemWatcher _watcher;
+        private static int _watcherDirty;
+        private static int _watcherActive;
+        private static int _watcherNeedsReset;
+        private static int _watcherDisposed;
+        private static long _nextAllowedReloadTicks;
+        private static bool _loggedWatcherWarning;
 
-        public static int Generation
+        private const string ConfigFileName = "bazaar-spine-triggers.cfg";
+        private const long FallbackStatIntervalTicks = 5L * TimeSpan.TicksPerSecond;
+        private const long RetryDelayTicks = 250L * TimeSpan.TicksPerMillisecond;
+
+        public static bool IsDirty
         {
             get
             {
-                lock (Sync)
+                if (Interlocked.CompareExchange(ref _watcherDirty, 0, 0) == 0)
                 {
-                    return _generation;
+                    return false;
                 }
+                long nextAllowed = Interlocked.Read(ref _nextAllowedReloadTicks);
+                return nextAllowed == 0L || DateTime.UtcNow.Ticks >= nextAllowed;
             }
+        }
+
+        public static int Generation
+        {
+            get { return _generation; }
         }
 
         public static int RuleCount
@@ -443,6 +462,28 @@ namespace BazaarSpineTrigger
             return true;
         }
 
+        public static List<string> GetAllLivePortraitSkelDirs()
+        {
+            ReloadIfNeeded();
+            List<string> dirs = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            lock (Sync)
+            {
+                if (!_livePortraitEnabled)
+                {
+                    return dirs;
+                }
+                foreach (LivePortraitRule rule in LivePortraitRules.Values)
+                {
+                    if (!string.IsNullOrEmpty(rule.SkelDir) && seen.Add(rule.SkelDir))
+                    {
+                        dirs.Add(rule.SkelDir);
+                    }
+                }
+            }
+            return dirs;
+        }
+
         public static bool TryGetLivePortrait(string skinAssetName, out LivePortraitRule rule)
         {
             rule = default(LivePortraitRule);
@@ -586,7 +627,149 @@ namespace BazaarSpineTrigger
 
         public static string ConfigFilePath()
         {
-            return Path.Combine(Paths.ConfigPath, "bazaar-spine-triggers.cfg");
+            return Path.Combine(Paths.ConfigPath, ConfigFileName);
+        }
+
+        public static void StartWatcher()
+        {
+            string path = ConfigFilePath();
+            lock (Sync)
+            {
+                Interlocked.Exchange(ref _watcherDisposed, 0);
+                EnsureWatcherLocked(path);
+            }
+        }
+
+        public static void DisposeWatcher()
+        {
+            lock (Sync)
+            {
+                Interlocked.Exchange(ref _watcherDisposed, 1);
+                DisposeWatcherLocked();
+            }
+        }
+
+        private static bool IsTargetConfigFile(string candidateName)
+        {
+            if (string.IsNullOrEmpty(candidateName))
+            {
+                return false;
+            }
+            string fileName = Path.GetFileName(candidateName);
+            return string.Equals(fileName, ConfigFileName, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void OnWatcherFileEvent(object sender, FileSystemEventArgs e)
+        {
+            try
+            {
+                if (e != null && IsTargetConfigFile(e.Name))
+                {
+                    Interlocked.Exchange(ref _watcherDirty, 1);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void OnWatcherRenamed(object sender, RenamedEventArgs e)
+        {
+            try
+            {
+                if (e != null && (IsTargetConfigFile(e.Name) || IsTargetConfigFile(e.OldName)))
+                {
+                    Interlocked.Exchange(ref _watcherDirty, 1);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void OnWatcherError(object sender, ErrorEventArgs e)
+        {
+            try
+            {
+                Interlocked.Exchange(ref _watcherActive, 0);
+                Interlocked.Exchange(ref _watcherNeedsReset, 1);
+                Interlocked.Exchange(ref _watcherDirty, 1);
+            }
+            catch
+            {
+            }
+        }
+
+        private static void EnsureWatcherLocked(string configPath)
+        {
+            if (Interlocked.CompareExchange(ref _watcherDisposed, 0, 0) != 0)
+            {
+                return;
+            }
+            if (_watcher != null && Interlocked.CompareExchange(ref _watcherActive, 0, 0) != 0)
+            {
+                return;
+            }
+            DisposeWatcherLocked();
+            try
+            {
+                string dir = Path.GetDirectoryName(configPath);
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+                {
+                    Interlocked.Exchange(ref _watcherActive, 0);
+                    return;
+                }
+                FileSystemWatcher fsw = new FileSystemWatcher(dir, "*");
+                fsw.IncludeSubdirectories = false;
+                fsw.NotifyFilter =
+                    NotifyFilters.LastWrite |
+                    NotifyFilters.FileName |
+                    NotifyFilters.Size |
+                    NotifyFilters.CreationTime;
+                fsw.Changed += OnWatcherFileEvent;
+                fsw.Created += OnWatcherFileEvent;
+                fsw.Deleted += OnWatcherFileEvent;
+                fsw.Renamed += OnWatcherRenamed;
+                fsw.Error += OnWatcherError;
+                fsw.EnableRaisingEvents = true;
+                _watcher = fsw;
+                Interlocked.Exchange(ref _watcherActive, 1);
+            }
+            catch (Exception ex)
+            {
+                DisposeWatcherLocked();
+                if (!_loggedWatcherWarning && Plugin.Log != null)
+                {
+                    _loggedWatcherWarning = true;
+                    Plugin.Log.LogWarning(
+                        "FileSystemWatcher unavailable for bazaar-spine-triggers.cfg, using 5s fallback polling: " +
+                        ex.Message);
+                }
+            }
+        }
+
+        private static void DisposeWatcherLocked()
+        {
+            Interlocked.Exchange(ref _watcherActive, 0);
+            FileSystemWatcher fsw = _watcher;
+            _watcher = null;
+            if (fsw == null)
+            {
+                return;
+            }
+            try
+            {
+                fsw.EnableRaisingEvents = false;
+                fsw.Changed -= OnWatcherFileEvent;
+                fsw.Created -= OnWatcherFileEvent;
+                fsw.Deleted -= OnWatcherFileEvent;
+                fsw.Renamed -= OnWatcherRenamed;
+                fsw.Error -= OnWatcherError;
+                fsw.Dispose();
+            }
+            catch
+            {
+            }
         }
 
         private static bool ParseBool(string val, bool fallback)
@@ -644,17 +827,69 @@ namespace BazaarSpineTrigger
 
         public static bool ReloadIfNeeded(bool force = false)
         {
+            long nowTicks = DateTime.UtcNow.Ticks;
+            if (!force && _loadedOnce)
+            {
+                bool dirtyPending = Interlocked.CompareExchange(ref _watcherDirty, 0, 0) != 0;
+                if (dirtyPending)
+                {
+                    long nextAllowed = Interlocked.Read(ref _nextAllowedReloadTicks);
+                    if (nextAllowed != 0L && nowTicks < nextAllowed)
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    long lastTicks = Interlocked.Read(ref _lastStatCheckTicks);
+                    if ((nowTicks - lastTicks) < FallbackStatIntervalTicks)
+                    {
+                        return false;
+                    }
+                }
+            }
+
             string path = ConfigFilePath();
             lock (Sync)
             {
-                long nowTicks = DateTime.UtcNow.Ticks;
-                if (!force && _loadedOnce && (nowTicks - _lastStatCheckTicks) < StatThrottleTicks)
+                nowTicks = DateTime.UtcNow.Ticks;
+                if (!force && _loadedOnce)
+                {
+                    long nextAllowed = Interlocked.Read(ref _nextAllowedReloadTicks);
+                    if (nextAllowed != 0L && nowTicks < nextAllowed)
+                    {
+                        return false;
+                    }
+                }
+                bool dirty = Interlocked.Exchange(ref _watcherDirty, 0) != 0;
+                if (Interlocked.Exchange(ref _watcherNeedsReset, 0) != 0)
+                {
+                    DisposeWatcherLocked();
+                }
+                if (!force && !dirty && _loadedOnce)
+                {
+                    long lastTicks = Interlocked.Read(ref _lastStatCheckTicks);
+                    if ((nowTicks - lastTicks) < FallbackStatIntervalTicks)
+                    {
+                        return false;
+                    }
+                }
+                Interlocked.Exchange(ref _lastStatCheckTicks, nowTicks);
+                EnsureWatcherLocked(path);
+
+                FileInfo fi;
+                bool exists;
+                try
+                {
+                    fi = new FileInfo(path);
+                    exists = fi.Exists;
+                }
+                catch
                 {
                     return false;
                 }
-                _lastStatCheckTicks = nowTicks;
 
-                if (!File.Exists(path))
+                if (!exists)
                 {
                     bool hadData = _loadedOnce &&
                         (Rules.Count > 0 || SceneRules.Count > 0 || PortraitAnimRules.Count > 0 || LivePortraitRules.Count > 0 || ActivePrefixes.Count > 0 || _pvpPlayerOnly);
@@ -672,6 +907,9 @@ namespace BazaarSpineTrigger
                     }
                     _loadedOnce = true;
                     _lastWriteUtc = DateTime.MinValue;
+                    _lastFileLength = -1L;
+                    _lastRawContent = null;
+                    Interlocked.Exchange(ref _nextAllowedReloadTicks, 0L);
                     if (hadData)
                     {
                         _generation++;
@@ -679,9 +917,48 @@ namespace BazaarSpineTrigger
                     return hadData;
                 }
 
-                DateTime writeUtc = File.GetLastWriteTimeUtc(path);
-                if (_loadedOnce && writeUtc == _lastWriteUtc)
+                DateTime writeUtc;
+                long fileLength;
+                try
                 {
+                    writeUtc = fi.LastWriteTimeUtc;
+                    fileLength = fi.Length;
+                }
+                catch
+                {
+                    return false;
+                }
+
+                if (_loadedOnce && !dirty && writeUtc == _lastWriteUtc && fileLength == _lastFileLength)
+                {
+                    Interlocked.Exchange(ref _nextAllowedReloadTicks, 0L);
+                    return false;
+                }
+
+                string rawContent;
+                try
+                {
+                    rawContent = File.ReadAllText(path);
+                }
+                catch (Exception ex)
+                {
+                    // Retry shortly if the external writer temporarily holds the file handle.
+                    Interlocked.Exchange(ref _watcherDirty, 1);
+                    Interlocked.Exchange(ref _nextAllowedReloadTicks, nowTicks + RetryDelayTicks);
+                    if (Plugin.Log != null)
+                    {
+                        Plugin.Log.LogWarning("Failed reading bazaar-spine-triggers.cfg: " + ex.Message);
+                    }
+                    return false;
+                }
+
+                Interlocked.Exchange(ref _nextAllowedReloadTicks, 0L);
+
+                if (_loadedOnce &&
+                    string.Equals(rawContent, _lastRawContent, StringComparison.Ordinal))
+                {
+                    _lastWriteUtc = writeUtc;
+                    _lastFileLength = fileLength;
                     return false;
                 }
 
@@ -697,93 +974,98 @@ namespace BazaarSpineTrigger
                 _origDir = string.Empty;
                 try
                 {
-                    string[] lines = File.ReadAllLines(path);
-                    foreach (string raw in lines)
+                    using (StringReader sr = new StringReader(rawContent))
                     {
-                        if (string.IsNullOrEmpty(raw))
+                        string raw;
+                        while ((raw = sr.ReadLine()) != null)
                         {
-                            continue;
-                        }
-                        string line = raw.Trim();
-                        if (line.Length == 0 || line[0] == '#' || line[0] == ';')
-                        {
-                            continue;
-                        }
-                        int eq = line.IndexOf('=');
-                        if (eq <= 0)
-                        {
-                            continue;
-                        }
-                        string key = line.Substring(0, eq).Trim();
-                        string val = line.Substring(eq + 1).Trim();
-                        if (string.Equals(key, "@pvp_player_only", StringComparison.OrdinalIgnoreCase))
-                        {
-                            _pvpPlayerOnly = ParseBool(val, false);
-                        }
-                        else if (string.Equals(key, "@scene_auto_normalize", StringComparison.OrdinalIgnoreCase))
-                        {
-                            _autoNormalizeScenes = ParseBool(val, true);
-                        }
-                        else if (string.Equals(key, "@live_portrait_enabled", StringComparison.OrdinalIgnoreCase))
-                        {
-                            _livePortraitEnabled = ParseBool(val, true);
-                        }
-                        else if (string.Equals(key, "@active_prefixes", StringComparison.OrdinalIgnoreCase))
-                        {
-                            string[] prefixes = val.Split(new[] { ',', ';', '|' }, StringSplitOptions.RemoveEmptyEntries);
-                            foreach (string p in prefixes)
+                            if (string.IsNullOrEmpty(raw))
                             {
-                                string np = NormalizePrefix(p);
-                                if (np.Length > 0)
+                                continue;
+                            }
+                            string line = raw.Trim();
+                            if (line.Length == 0 || line[0] == '#' || line[0] == ';')
+                            {
+                                continue;
+                            }
+                            int eq = line.IndexOf('=');
+                            if (eq <= 0)
+                            {
+                                continue;
+                            }
+                            string key = line.Substring(0, eq).Trim();
+                            string val = line.Substring(eq + 1).Trim();
+                            if (string.Equals(key, "@pvp_player_only", StringComparison.OrdinalIgnoreCase))
+                            {
+                                _pvpPlayerOnly = ParseBool(val, false);
+                            }
+                            else if (string.Equals(key, "@scene_auto_normalize", StringComparison.OrdinalIgnoreCase))
+                            {
+                                _autoNormalizeScenes = ParseBool(val, true);
+                            }
+                            else if (string.Equals(key, "@live_portrait_enabled", StringComparison.OrdinalIgnoreCase))
+                            {
+                                _livePortraitEnabled = ParseBool(val, true);
+                            }
+                            else if (string.Equals(key, "@active_prefixes", StringComparison.OrdinalIgnoreCase))
+                            {
+                                string[] prefixes = val.Split(new[] { ',', ';', '|' }, StringSplitOptions.RemoveEmptyEntries);
+                                foreach (string p in prefixes)
                                 {
-                                    ActivePrefixes.Add(np);
+                                    string np = NormalizePrefix(p);
+                                    if (np.Length > 0)
+                                    {
+                                        ActivePrefixes.Add(np);
+                                    }
                                 }
                             }
-                        }
-                        else if (string.Equals(key, "@orig_dir", StringComparison.OrdinalIgnoreCase))
-                        {
-                            _origDir = val;
-                        }
-                        else if (key.StartsWith("@scene.", StringComparison.OrdinalIgnoreCase))
-                        {
-                            string rest = key.Substring("@scene.".Length);
-                            int dot = rest.LastIndexOf('.');
-                            if (dot > 0 && dot < rest.Length - 1)
+                            else if (string.Equals(key, "@orig_dir", StringComparison.OrdinalIgnoreCase))
                             {
-                                string pfx = NormalizePrefix(rest.Substring(0, dot));
-                                string scn = rest.Substring(dot + 1).Trim();
-                                ScenePlacementRule parsed;
-                                if (pfx.Length > 0 && scn.Length > 0 && TryParseSceneRuleValue(val, out parsed))
+                                _origDir = val;
+                            }
+                            else if (key.StartsWith("@scene.", StringComparison.OrdinalIgnoreCase))
+                            {
+                                string rest = key.Substring("@scene.".Length);
+                                int dot = rest.LastIndexOf('.');
+                                if (dot > 0 && dot < rest.Length - 1)
                                 {
-                                    SceneRules[pfx + "|" + scn] = parsed;
-                                    ActivePrefixes.Add(pfx);
+                                    string pfx = NormalizePrefix(rest.Substring(0, dot));
+                                    string scn = rest.Substring(dot + 1).Trim();
+                                    ScenePlacementRule parsed;
+                                    if (pfx.Length > 0 && scn.Length > 0 && TryParseSceneRuleValue(val, out parsed))
+                                    {
+                                        SceneRules[pfx + "|" + scn] = parsed;
+                                        ActivePrefixes.Add(pfx);
+                                    }
                                 }
                             }
-                        }
-                        else if (key.StartsWith("@portrait_anim.", StringComparison.OrdinalIgnoreCase))
-                        {
-                            string pfx = NormalizeSkinPrefix(key.Substring("@portrait_anim.".Length));
-                            PortraitAnimRule prule;
-                            if (pfx.Length > 0 && TryParsePortraitAnimValue(val, out prule))
+                            else if (key.StartsWith("@portrait_anim.", StringComparison.OrdinalIgnoreCase))
                             {
-                                PortraitAnimRules[pfx] = prule;
+                                string pfx = NormalizeSkinPrefix(key.Substring("@portrait_anim.".Length));
+                                PortraitAnimRule prule;
+                                if (pfx.Length > 0 && TryParsePortraitAnimValue(val, out prule))
+                                {
+                                    PortraitAnimRules[pfx] = prule;
+                                }
                             }
-                        }
-                        else if (key.StartsWith("@live_portrait.", StringComparison.OrdinalIgnoreCase))
-                        {
-                            string pfx = NormalizeSkinPrefix(key.Substring("@live_portrait.".Length));
-                            LivePortraitRule lrule;
-                            if (pfx.Length > 0 && TryParseLivePortraitValue(val, out lrule))
+                            else if (key.StartsWith("@live_portrait.", StringComparison.OrdinalIgnoreCase))
                             {
-                                LivePortraitRules[pfx] = lrule;
+                                string pfx = NormalizeSkinPrefix(key.Substring("@live_portrait.".Length));
+                                LivePortraitRule lrule;
+                                if (pfx.Length > 0 && TryParseLivePortraitValue(val, out lrule))
+                                {
+                                    LivePortraitRules[pfx] = lrule;
+                                }
                             }
-                        }
-                        else if (key.Length > 0 && val.Length > 0 && key[0] != '@')
-                        {
-                            Rules[key] = val;
+                            else if (key.Length > 0 && val.Length > 0 && key[0] != '@')
+                            {
+                                Rules[key] = val;
+                            }
                         }
                     }
                     _lastWriteUtc = writeUtc;
+                    _lastFileLength = fileLength;
+                    _lastRawContent = rawContent;
                     _loadedOnce = true;
                     _generation++;
                     if (wasLoaded && Plugin.Log != null)

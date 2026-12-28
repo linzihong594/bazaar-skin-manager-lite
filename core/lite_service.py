@@ -84,6 +84,7 @@ from voice_catalog import (
     count_pack_voices,
     discover_pack_voices,
     ensure_runtime_compatible_wav,
+    invalidate_pack_voice_cache,
 )
 
 
@@ -290,7 +291,77 @@ class LiteSkinService:
         self._registry = AdapterRegistry.load(adapters_dir())
         self._hero_display = self._load_hero_display_names()
         self._settings: dict = {"game_dir": None, "enabled_packs": {}}
+        self._ws_cache_lock = threading.RLock()
+        self._ws_cache_root: str | None = None
+        self._ws_root_mtime_ns: int | None = None
+        # dir_key -> (studio_mtime_ns, studio_size, pack_id, StudioWorkspace)
+        self._ws_dir_cache: dict[str, tuple[int, int, str, StudioWorkspace]] = {}
+        # dir_key -> (studio_sig, audio_sig, thumb_path, audio_route_count, audio_manifest)
+        self._pack_meta_cache: dict[
+            str,
+            tuple[
+                tuple[int, int] | None,
+                tuple[int, int] | None,
+                Path | None,
+                int,
+                dict | None,
+            ],
+        ] = {}
+        self._cached_pack_hashes: dict[str, str] | None = None
         self.load_settings()
+
+    @staticmethod
+    def _file_stat_sig(path: Path | None) -> tuple[int, int] | None:
+        if path is None:
+            return None
+        try:
+            st = os.stat(path)
+            return (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return None
+
+    def invalidate_pack_cache(
+        self,
+        pack_id: str | None = None,
+        *,
+        workspace_dir: Path | None = None,
+        invalidate_voices: bool = False,
+    ) -> None:
+        """Precisely invalidate cached workspace/pack metadata for one pack (or all packs if omitted)."""
+        with self._ws_cache_lock:
+            if pack_id is None and workspace_dir is None:
+                self._ws_dir_cache.clear()
+                self._pack_meta_cache.clear()
+                self._cached_pack_hashes = None
+                self._ws_root_mtime_ns = None
+                if invalidate_voices:
+                    invalidate_pack_voice_cache(None)
+                return
+
+            self._cached_pack_hashes = None
+            self._ws_root_mtime_ns = None
+            evict_dirs: set[str] = set()
+            if workspace_dir is not None:
+                try:
+                    evict_dirs.add(str(Path(workspace_dir).resolve()))
+                except OSError:
+                    evict_dirs.add(str(workspace_dir))
+            if pack_id is not None:
+                pid_cf = str(pack_id).strip().casefold()
+                for dir_key, entry in list(self._ws_dir_cache.items()):
+                    if entry[2].casefold() == pid_cf:
+                        evict_dirs.add(dir_key)
+
+            for dir_key in evict_dirs:
+                self._ws_dir_cache.pop(dir_key, None)
+                self._pack_meta_cache.pop(dir_key, None)
+
+        if invalidate_voices:
+            if evict_dirs:
+                for dir_key in evict_dirs:
+                    invalidate_pack_voice_cache(dir_key)
+            elif workspace_dir is not None:
+                invalidate_pack_voice_cache(workspace_dir)
 
     def _load_hero_display_names(self) -> dict[str, str]:
         mapping: dict[str, str] = {}
@@ -854,26 +925,59 @@ class LiteSkinService:
         source_skin = str(target.get("skin") or "").strip() or ""
 
         visual_slots = state.get("visual_slots") or {}
-        thumb: Path | None = None
-        for slot in THUMBNAIL_PRIORITY:
-            rel = visual_slots.get(slot)
-            if rel:
-                candidate = workspace.directory / str(rel)
-                if candidate.is_file():
-                    thumb = candidate
-                    break
-        if thumb is None:
-            for rel in visual_slots.values():
-                candidate = workspace.directory / str(rel)
-                if candidate.is_file():
-                    thumb = candidate
-                    break
-
         anim = state.get("animation") or {}
         has_spine = anim.get("mode") == "spine" and bool(anim.get("files"))
 
-        audio = workspace.audio_manifest() or {}
-        audio_count = sum(1 for r in (audio.get("routes") or []) if r.get("variants"))
+        dir_key = str(workspace.directory.resolve())
+        studio_sig = self._file_stat_sig(workspace.directory / "studio.json")
+        audio_rel = state.get("audio_manifest")
+        audio_path = (workspace.directory / str(audio_rel)) if audio_rel else None
+        audio_sig = self._file_stat_sig(audio_path)
+
+        thumb: Path | None = None
+        audio_count = 0
+        audio: dict = {}
+        cache_hit = False
+
+        with self._ws_cache_lock:
+            cached_meta = self._pack_meta_cache.get(dir_key)
+            if (
+                cached_meta is not None
+                and cached_meta[0] == studio_sig
+                and cached_meta[1] == audio_sig
+            ):
+                thumb = cached_meta[2]
+                if thumb is None or thumb.is_file():
+                    audio_count = cached_meta[3]
+                    audio = cached_meta[4] or {}
+                    cache_hit = True
+
+        if not cache_hit:
+            thumb = None
+            for slot in THUMBNAIL_PRIORITY:
+                rel = visual_slots.get(slot)
+                if rel:
+                    candidate = workspace.directory / str(rel)
+                    if candidate.is_file():
+                        thumb = candidate
+                        break
+            if thumb is None:
+                for rel in visual_slots.values():
+                    candidate = workspace.directory / str(rel)
+                    if candidate.is_file():
+                        thumb = candidate
+                        break
+            audio = workspace.audio_manifest() or {}
+            audio_count = sum(1 for r in (audio.get("routes") or []) if r.get("variants"))
+            with self._ws_cache_lock:
+                self._pack_meta_cache[dir_key] = (
+                    studio_sig,
+                    audio_sig,
+                    thumb,
+                    audio_count,
+                    audio,
+                )
+
         voice_file_count = count_pack_voices(workspace.directory, audio)
 
         assigned_list = self._assigned_adapters_for_pack(pack_id)
@@ -916,19 +1020,91 @@ class LiteSkinService:
     def _load_workspaces(self) -> dict[str, StudioWorkspace]:
         root = workspaces_root()
         if not root.is_dir():
+            with self._ws_cache_lock:
+                self._ws_dir_cache.clear()
+                self._pack_meta_cache.clear()
+                self._cached_pack_hashes = {}
+                self._ws_root_mtime_ns = None
             return {}
+
+        root_key = str(root.resolve())
+        try:
+            root_mtime_ns: int | None = int(os.stat(root).st_mtime_ns)
+        except OSError:
+            root_mtime_ns = None
+
+        try:
+            with os.scandir(root) as it:
+                dir_entries = sorted(
+                    (e for e in it if e.is_dir(follow_symlinks=True)),
+                    key=lambda e: e.name,
+                )
+        except OSError:
+            return {}
+
         loaded: dict[str, StudioWorkspace] = {}
-        for child in sorted(root.iterdir()):
-            if not child.is_dir() or not (child / "studio.json").is_file():
-                continue
-            try:
-                ws = StudioWorkspace.load(child)
-                pack_id = str((ws.state.get("pack") or {}).get("id") or "").strip()
-                if pack_id:
-                    loaded[pack_id] = ws
-            except Exception:
-                continue
+        hashes: dict[str, str] = {}
+        seen_dirs: set[str] = set()
+
+        with self._ws_cache_lock:
+            if self._ws_cache_root != root_key:
+                self._ws_dir_cache.clear()
+                self._pack_meta_cache.clear()
+                self._cached_pack_hashes = None
+                self._ws_cache_root = root_key
+
+            for entry in dir_entries:
+                child = Path(entry.path)
+                studio_sig = self._file_stat_sig(child / "studio.json")
+                if studio_sig is None:
+                    continue
+                dir_key = str(child.resolve())
+                seen_dirs.add(dir_key)
+
+                cached = self._ws_dir_cache.get(dir_key)
+                if (
+                    cached is not None
+                    and cached[0] == studio_sig[0]
+                    and cached[1] == studio_sig[1]
+                ):
+                    pack_id, ws = cached[2], cached[3]
+                else:
+                    try:
+                        ws = StudioWorkspace.load(child)
+                    except Exception:
+                        continue
+                    pack_id = str((ws.state.get("pack") or {}).get("id") or "").strip()
+                    if not pack_id:
+                        continue
+                    self._ws_dir_cache[dir_key] = (
+                        studio_sig[0],
+                        studio_sig[1],
+                        pack_id,
+                        ws,
+                    )
+                    self._pack_meta_cache.pop(dir_key, None)
+
+                loaded[pack_id] = ws
+                hashes[pack_id.casefold()] = (
+                    str(ws.state.get("source_zip_sha256") or "").strip().lower()
+                )
+
+            stale_dirs = [k for k in self._ws_dir_cache if k not in seen_dirs]
+            for stale_key in stale_dirs:
+                self._ws_dir_cache.pop(stale_key, None)
+                self._pack_meta_cache.pop(stale_key, None)
+            self._ws_root_mtime_ns = root_mtime_ns
+            self._cached_pack_hashes = hashes
+
         return loaded
+
+    def get_pack_info(self, pack_id: str) -> PackInfo | None:
+        """Build PackInfo for a single pack without rebuilding every pack in the library."""
+        ws = self._load_workspaces().get(pack_id)
+        if ws is None:
+            return None
+        deployed_map, _, deployed_adapters = self._deployed_pack_map()
+        return self._build_pack_info(ws, deployed_map, deployed_adapters)
 
     def list_packs(self) -> list[PackInfo]:
         deployed_map, _, deployed_adapters = self._deployed_pack_map()
@@ -1239,6 +1415,17 @@ class LiteSkinService:
         ):
             ws.state["lite_settings_dirty"] = True
         ws.save()
+        self.invalidate_pack_cache(
+            pack_id,
+            workspace_dir=ws.directory,
+            invalidate_voices=True,
+        )
+        if existing_old_id and existing_old_id != pack_id:
+            self.invalidate_pack_cache(
+                existing_old_id,
+                workspace_dir=existing_old_dir,
+                invalidate_voices=True,
+            )
 
         replaced_name: str | None = None
         if assigned_adapter is not None:
@@ -1370,6 +1557,11 @@ class LiteSkinService:
             if ws is not None and ws.directory.is_dir():
                 shutil.rmtree(ws.directory)
                 deleted += 1
+            self.invalidate_pack_cache(
+                pid,
+                workspace_dir=ws.directory if ws is not None else None,
+                invalidate_voices=True,
+            )
         enabled_map = self._settings.get("enabled_packs") or {}
         for adapter_id, pid in list(enabled_map.items()):
             if pid in targets:
@@ -1853,6 +2045,7 @@ class LiteSkinService:
             ws.state["lite_settings_dirty"] = True
             ws.save()
 
+        self.invalidate_pack_cache(pack_id, workspace_dir=ws.directory, invalidate_voices=False)
         result = self.get_skin_placement(pack_id)
         result["live_synced"] = live_synced
         result["requires_reinstall"] = requires_reinstall
@@ -1892,6 +2085,7 @@ class LiteSkinService:
         ws.state["lite_settings_dirty"] = True
         ws.save()
         ws.build_pack()
+        self.invalidate_pack_cache(pack_id, workspace_dir=ws.directory, invalidate_voices=False)
         return dest
 
     def generate_3d_animated_portrait(
@@ -1959,6 +2153,7 @@ class LiteSkinService:
         ws.state["lite_settings_dirty"] = True
         ws.save()
         ws.build_pack()
+        self.invalidate_pack_cache(pack_id, workspace_dir=ws.directory, invalidate_voices=False)
 
         get_logger().info(
             "Generated 3D animated portrait for %s (%dx%d=%d frames @ %.2ffps, scenic_bg=%s)",
@@ -2306,6 +2501,7 @@ class LiteSkinService:
         ws.state["lite_settings_dirty"] = True
         ws.save()
         ws.build_pack()
+        self.invalidate_pack_cache(pack_id, workspace_dir=ws.directory, invalidate_voices=True)
         return self.get_skin_voices(pack_id)
 
     # ---- Deploy & Restore ------------------------------------------------
@@ -2954,6 +3150,12 @@ class LiteSkinService:
             if not had_failure:
                 ws.state["lite_settings_dirty"] = False
                 ws.save()
+                cleaned_pid = str((ws.state.get("pack") or {}).get("id") or "").strip()
+                self.invalidate_pack_cache(
+                    cleaned_pid or None,
+                    workspace_dir=ws.directory,
+                    invalidate_voices=False,
+                )
         bep = result.get("bepinex") or {}
         deployed_names = [
             self._format_pack_record_label(p) for p in (result.get("packs") or [])
@@ -3053,11 +3255,33 @@ class LiteSkinService:
         return root
 
     def get_local_pack_hashes(self) -> dict[str, str]:
-        """Return {pack_id.casefold(): source_zip_sha256} for all locally imported packs."""
-        out: dict[str, str] = {}
-        for pid, ws in self._load_workspaces().items():
-            out[pid.casefold()] = str(ws.state.get("source_zip_sha256") or "").strip().lower()
-        return out
+        """Return {pack_id.casefold(): source_zip_sha256} for all locally imported packs.
+
+        Directly reuses the cached workspace scan from ``_load_workspaces()`` when
+        the workspaces directory has not changed, avoiding a second directory walk
+        during refresh.
+        """
+        root = workspaces_root()
+        if not root.is_dir():
+            with self._ws_cache_lock:
+                self._cached_pack_hashes = {}
+            return {}
+        root_key = str(root.resolve())
+        try:
+            root_mtime_ns: int | None = int(os.stat(root).st_mtime_ns)
+        except OSError:
+            root_mtime_ns = None
+        with self._ws_cache_lock:
+            if (
+                self._cached_pack_hashes is not None
+                and self._ws_cache_root == root_key
+                and root_mtime_ns is not None
+                and self._ws_root_mtime_ns == root_mtime_ns
+            ):
+                return dict(self._cached_pack_hashes)
+        self._load_workspaces()
+        with self._ws_cache_lock:
+            return dict(self._cached_pack_hashes or {})
 
     def download_and_import_store_skin(
         self,

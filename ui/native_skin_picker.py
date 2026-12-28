@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -42,7 +43,17 @@ from ui.theme import (
 _THUMB_SIZE = 50
 
 
-def _make_rounded_thumb(path: Path | None, fallback_text: str) -> ctk.CTkImage:
+@lru_cache(maxsize=4)
+def _get_picker_round_mask(size: int = _THUMB_SIZE) -> Image.Image:
+    mask = Image.new("L", (size * 2, size * 2), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        [0, 0, size * 2 - 1, size * 2 - 1], radius=18, fill=255
+    )
+    return mask
+
+
+def _make_rounded_thumb_pil(path: Path | None, fallback_text: str) -> Image.Image:
+    """Decode and round-clip a picker thumbnail as a pure PIL RGBA image (thread-safe)."""
     size = _THUMB_SIZE
     if path is not None and path.is_file():
         try:
@@ -72,17 +83,33 @@ def _make_rounded_thumb(path: Path | None, fallback_text: str) -> ctk.CTkImage:
             fill=(148, 176, 218, 255),
         )
 
-    mask = Image.new("L", (size * 2, size * 2), 0)
-    ImageDraw.Draw(mask).rounded_rectangle(
-        [0, 0, size * 2 - 1, size * 2 - 1], radius=18, fill=255
-    )
+    mask = _get_picker_round_mask(size)
     out = Image.new("RGBA", (size * 2, size * 2), (0, 0, 0, 0))
     out.paste(im, (0, 0), mask)
-    return ctk.CTkImage(light_image=out, dark_image=out, size=(size, size))
+    return out
+
+
+def _make_rounded_thumb(path: Path | None, fallback_text: str) -> ctk.CTkImage:
+    out = _make_rounded_thumb_pil(path, fallback_text)
+    return ctk.CTkImage(light_image=out, dark_image=out, size=(_THUMB_SIZE, _THUMB_SIZE))
+
+
+def _thumb_cache_key(entry: NativeSkinEntry) -> tuple[str, str, int]:
+    path = entry.thumbnail_path
+    path_str = str(path) if path is not None else ""
+    mtime = 0
+    if path is not None and path.is_file():
+        try:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            mtime = 0
+    return (entry.adapter_id, path_str, mtime)
 
 
 class NativeSkinPickerDialog(ctk.CTkToplevel):
     """Pick any supported native skin of a hero, pinning player-owned skins at the top."""
+
+    _SEARCH_DEBOUNCE_MS = 150
 
     def __init__(
         self,
@@ -120,16 +147,24 @@ class NativeSkinPickerDialog(ctk.CTkToplevel):
         self._sync_enabling: bool = False
         self._last_snapshot_mtime_ns: int = 0
         self._loading: bool = True
+        self._thumb_pil_cache: dict[tuple[str, str, int], Image.Image] = {}
         self._thumb_cache: dict[tuple[str, str, int], ctk.CTkImage] = {}
         self._thumb_refs: list[ctk.CTkImage] = []
         self._thumb_labels: dict[str, ctk.CTkLabel] = {}
         self._row_widgets: dict[str, dict] = {}
+        self._row_pool: dict[str, dict] = {}
+        self._row_pool_signature: tuple | None = None
+        self._entry_search_index: dict[str, str] = {}
+        self._loading_lbl: ctk.CTkLabel | None = None
+        self._empty_lbl: ctk.CTkLabel | None = None
         self._closed = False
         self._poll_job: str | None = None
         self._search_job: str | None = None
         self._watch_job: str | None = None
         self._enable_job: str | None = None
-        self._pending_result: tuple[list[NativeSkinEntry], bool, dict] | None = None
+        self._pending_result: tuple[
+            list[NativeSkinEntry], bool, dict, dict[tuple[str, str, int], Image.Image]
+        ] | None = None
         self._pending_error: str | None = None
         self._pending_thumbs_done = False
         self._pending_enable_done = False
@@ -376,7 +411,7 @@ class NativeSkinPickerDialog(ctk.CTkToplevel):
                 self.after_cancel(self._search_job)
             except Exception:
                 pass
-        self._search_job = self.after(120, self._flush_scheduled_render)
+        self._search_job = self.after(self._SEARCH_DEBOUNCE_MS, self._flush_scheduled_render)
 
     def _flush_scheduled_render(self) -> None:
         self._search_job = None
@@ -385,18 +420,16 @@ class NativeSkinPickerDialog(ctk.CTkToplevel):
         self._render_rows()
 
     def _get_cached_thumb(self, entry: NativeSkinEntry) -> ctk.CTkImage:
-        path = entry.thumbnail_path
-        path_str = str(path) if path is not None else ""
-        mtime = 0
-        if path is not None and path.is_file():
-            try:
-                mtime = path.stat().st_mtime_ns
-            except OSError:
-                mtime = 0
-        key = (entry.adapter_id, path_str, mtime)
+        key = _thumb_cache_key(entry)
         cached = self._thumb_cache.get(key)
         if cached is None:
-            cached = _make_rounded_thumb(path, entry.label)
+            pil_img = self._thumb_pil_cache.get(key)
+            if pil_img is None:
+                pil_img = _make_rounded_thumb_pil(entry.thumbnail_path, entry.label)
+                self._thumb_pil_cache[key] = pil_img
+            cached = ctk.CTkImage(
+                light_image=pil_img, dark_image=pil_img, size=(_THUMB_SIZE, _THUMB_SIZE)
+            )
             self._thumb_cache[key] = cached
         return cached
 
@@ -412,12 +445,18 @@ class NativeSkinPickerDialog(ctk.CTkToplevel):
                 child.destroy()
             except Exception:
                 pass
-        ctk.CTkLabel(
+        self._row_pool.clear()
+        self._row_widgets.clear()
+        self._thumb_labels.clear()
+        self._row_pool_signature = None
+        self._empty_lbl = None
+        self._loading_lbl = ctk.CTkLabel(
             self.scroll,
             text="正在扫描原版皮肤…",
             font=(FONT_FAMILY, 12),
             text_color=TEXT_MUTED,
-        ).grid(row=0, column=0, pady=48)
+        )
+        self._loading_lbl.grid(row=0, column=0, pady=48)
 
     def _refresh_sync_banner(self) -> None:
         self.btn_sync_primary.pack_forget()
@@ -540,10 +579,19 @@ class NativeSkinPickerDialog(ctk.CTkToplevel):
         entries: list[NativeSkinEntry],
         synced: bool,
         sync_status: dict | None = None,
+        predecoded_thumbs: dict[tuple[str, str, int], Image.Image] | None = None,
     ) -> None:
         self._loading = False
         self._entries = entries
         self._owned_synced = synced
+        if predecoded_thumbs:
+            self._thumb_pil_cache.update(predecoded_thumbs)
+        self._entry_search_index = {
+            e.adapter_id.casefold(): (
+                f"{e.display_name_zh} {e.display_name_en} {e.internal_name} {e.skin_key}".casefold()
+            )
+            for e in entries
+        }
         if sync_status is not None:
             self._runtime_sync_ready = bool(sync_status.get("runtime_ready"))
             self._last_snapshot_mtime_ns = int(sync_status.get("snapshot_mtime_ns") or 0)
@@ -556,6 +604,7 @@ class NativeSkinPickerDialog(ctk.CTkToplevel):
         self._pending_thumbs_done = False
         self._pending_result = None
         self._pending_error = None
+        existing_pil_keys = set(self._thumb_pil_cache.keys()) | set(self._thumb_cache.keys())
 
         def _worker() -> None:
             try:
@@ -564,8 +613,16 @@ class NativeSkinPickerDialog(ctk.CTkToplevel):
                 )
                 if not self.include_default:
                     entries = [e for e in entries if not e.is_default]
+                # Pre-decode & round-clip thumbnails off the UI thread
+                predecoded: dict[tuple[str, str, int], Image.Image] = {}
+                for e in entries:
+                    if self._closed:
+                        return
+                    key = _thumb_cache_key(e)
+                    if key not in existing_pil_keys and key not in predecoded:
+                        predecoded[key] = _make_rounded_thumb_pil(e.thumbnail_path, e.label)
                 sync_status = self.service.owned_skin_sync_status()
-                self._pending_result = (entries, synced, sync_status)
+                self._pending_result = (entries, synced, sync_status, predecoded)
             except Exception as exc:
                 self._pending_error = str(exc)
             finally:
@@ -580,9 +637,11 @@ class NativeSkinPickerDialog(ctk.CTkToplevel):
             return
         if self._pending_thumbs_done:
             if self._pending_result is not None:
-                entries, synced, sync_status = self._pending_result
+                entries, synced, sync_status, predecoded = self._pending_result
                 self._pending_result = None
-                self._apply_loaded_entries(entries, synced, sync_status)
+                self._apply_loaded_entries(
+                    entries, synced, sync_status, predecoded_thumbs=predecoded
+                )
             else:
                 self._loading = False
                 self.sync_status_lbl.configure(
@@ -593,41 +652,38 @@ class NativeSkinPickerDialog(ctk.CTkToplevel):
             return
         self._poll_job = self.after(120, self._poll_thumbs)
 
-    def _render_rows(self) -> None:
+    def _compute_pool_signature(self) -> tuple:
+        return tuple(
+            (
+                e.adapter_id.casefold(),
+                e.owned,
+                e.equipped,
+                e.is_default,
+                e.adapter_id.casefold() in self.existing_adapter_ids,
+                str(e.thumbnail_path) if e.thumbnail_path is not None else "",
+            )
+            for e in self._entries
+        )
+
+    def _ensure_row_pool(self) -> None:
+        sig = self._compute_pool_signature()
+        if self._row_pool_signature == sig and len(self._row_pool) == len(self._entries):
+            return
+
         for child in list(self.scroll.winfo_children()):
             try:
                 child.destroy()
             except Exception:
                 pass
+        self._loading_lbl = None
+        self._empty_lbl = None
         self._thumb_refs.clear()
         self._thumb_labels.clear()
         self._row_widgets.clear()
+        self._row_pool.clear()
+        self._row_pool_signature = sig
 
-        query = self.search_var.get().strip().casefold()
-        owned_only = bool(self.owned_only_var.get()) and self._owned_synced
-
-        filtered: list[NativeSkinEntry] = []
         for entry in self._entries:
-            if owned_only and entry.owned is not True:
-                continue
-            if query:
-                hay = f"{entry.display_name_zh} {entry.display_name_en} {entry.internal_name} {entry.skin_key}".casefold()
-                if query not in hay:
-                    continue
-            filtered.append(entry)
-
-        self._filtered_entries = filtered
-        if not filtered:
-            ctk.CTkLabel(
-                self.scroll,
-                text="没有符合条件的原版皮肤" if query or owned_only else "未检测到该英雄的额外标准 Spine 原版皮肤",
-                font=(FONT_FAMILY, 12),
-                text_color=TEXT_MUTED,
-            ).grid(row=0, column=0, pady=40)
-            self._update_multi_select_controls()
-            return
-
-        for idx, entry in enumerate(filtered):
             aid_key = entry.adapter_id.casefold()
             already_added = aid_key in self.existing_adapter_ids
             is_selected = self.multi_add and (not already_added) and (aid_key in self._selected_ids)
@@ -643,7 +699,6 @@ class NativeSkinPickerDialog(ctk.CTkToplevel):
                 border_color=row_border,
                 corner_radius=10,
             )
-            row.grid(row=idx, column=0, sticky="ew", padx=6, pady=4)
             row.grid_columnconfigure(1, weight=1)
 
             thumb = self._get_cached_thumb(entry)
@@ -749,12 +804,13 @@ class NativeSkinPickerDialog(ctk.CTkToplevel):
                         font=(FONT_FAMILY, 10, "bold"),
                     )
                     done_lbl.grid(row=0, column=2, padx=(8, 10), pady=7, sticky="e")
-                    self._row_widgets[aid_key] = {
+                    rw = {
                         "row": row,
                         "base_bg": base_bg,
                         "base_border": base_border,
                         "already_added": True,
                         "added_badge": added_badge,
+                        "grid_row": None,
                     }
                 else:
                     chk_var = tk.BooleanVar(value=is_selected)
@@ -770,7 +826,7 @@ class NativeSkinPickerDialog(ctk.CTkToplevel):
                         command=lambda k=aid_key, v=chk_var: self._set_item_selected(k, bool(v.get())),
                     )
                     chk.grid(row=0, column=2, padx=(8, 12), pady=7, sticky="e")
-                    self._row_widgets[aid_key] = {
+                    rw = {
                         "row": row,
                         "chk_var": chk_var,
                         "chk": chk,
@@ -778,6 +834,7 @@ class NativeSkinPickerDialog(ctk.CTkToplevel):
                         "base_border": base_border,
                         "already_added": False,
                         "added_badge": added_badge,
+                        "grid_row": None,
                     }
                     # Click anywhere on the row to toggle checkbox effortlessly
                     for click_w in (row, tlbl, info, title_line, title_lbl, sub_lbl):
@@ -811,11 +868,86 @@ class NativeSkinPickerDialog(ctk.CTkToplevel):
                     command=lambda e=entry: self._pick(e),
                 )
                 action_btn.grid(row=0, column=2, padx=(8, 10), pady=7, sticky="e")
-                self._row_widgets[aid_key] = {
+                rw = {
                     "row": row,
                     "button": action_btn,
                     "added_badge": added_badge,
+                    "grid_row": None,
                 }
+            self._row_pool[aid_key] = rw
+            self._row_widgets[aid_key] = rw
+
+    def _render_rows(self) -> None:
+        if self._loading_lbl is not None and self._loading_lbl.winfo_exists():
+            self._loading_lbl.grid_forget()
+
+        self._ensure_row_pool()
+
+        query = self.search_var.get().strip().casefold()
+        owned_only = bool(self.owned_only_var.get()) and self._owned_synced
+
+        filtered: list[NativeSkinEntry] = []
+        for entry in self._entries:
+            if owned_only and entry.owned is not True:
+                continue
+            if query:
+                aid_key = entry.adapter_id.casefold()
+                hay = self._entry_search_index.get(
+                    aid_key,
+                    f"{entry.display_name_zh} {entry.display_name_en} {entry.internal_name} {entry.skin_key}".casefold(),
+                )
+                if query not in hay:
+                    continue
+            filtered.append(entry)
+
+        self._filtered_entries = filtered
+        visible_keys = {e.adapter_id.casefold() for e in filtered}
+
+        for aid_key, rw in self._row_pool.items():
+            if aid_key not in visible_keys and rw.get("grid_row") is not None:
+                rw["row"].grid_forget()
+                rw["grid_row"] = None
+
+        if not filtered:
+            empty_txt = (
+                "没有符合条件的原版皮肤"
+                if query or owned_only
+                else "未检测到该英雄的额外标准 Spine 原版皮肤"
+            )
+            if self._empty_lbl is None or not self._empty_lbl.winfo_exists():
+                self._empty_lbl = ctk.CTkLabel(
+                    self.scroll,
+                    text=empty_txt,
+                    font=(FONT_FAMILY, 12),
+                    text_color=TEXT_MUTED,
+                )
+            else:
+                self._empty_lbl.configure(text=empty_txt)
+            self._empty_lbl.grid(row=0, column=0, pady=40)
+            self._update_multi_select_controls()
+            return
+
+        if self._empty_lbl is not None and self._empty_lbl.winfo_exists():
+            self._empty_lbl.grid_forget()
+
+        for idx, entry in enumerate(filtered):
+            aid_key = entry.adapter_id.casefold()
+            rw = self._row_pool.get(aid_key)
+            if rw is None:
+                continue
+            if self.multi_add and not rw.get("already_added"):
+                is_selected = aid_key in self._selected_ids
+                chk_var = rw.get("chk_var")
+                if chk_var is not None and bool(chk_var.get()) != is_selected:
+                    chk_var.set(is_selected)
+                rw["row"].configure(
+                    fg_color="#1A2E4A" if is_selected else rw["base_bg"],
+                    border_width=2 if is_selected else 1,
+                    border_color=BORDER_ACCENT if is_selected else rw["base_border"],
+                )
+            if rw.get("grid_row") != idx:
+                rw["row"].grid(row=idx, column=0, sticky="ew", padx=6, pady=4)
+                rw["grid_row"] = idx
 
         self._update_multi_select_controls()
 

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import re
 import threading
 import time
@@ -75,6 +76,11 @@ class SkinSettingsDialog(ctk.CTkToplevel):
     TAB_STANDING = "静态立绘"
 
     SCENE_BASE_KEY = "__base__"
+    _VOICE_SEARCH_DEBOUNCE_MS = 150
+    _ANIM_FRAME_INTERVAL_MS = 42  # ~24 fps smooth animation throttle
+    _HQ_REFINE_DEBOUNCE_MS = 120
+    _MAX_SCENE_OVERLAY_CACHE = 16
+
     SCENE_OPTIONS: tuple[tuple[str, str], ...] = (
         ("__base__", "全局基准"),
         ("MainMenu", "主界面"),
@@ -101,14 +107,28 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         voice_data: dict | None = None,
         *,
         on_saved,
+        voices: dict | None = None,
     ) -> None:
         super().__init__(parent)
         self.parent_app = parent
         self.service = service
         self.pack = pack
         self.placement = placement
-        self.voice_data = voice_data or {"voices": [], "slots": []}
+        provided_voice_data = voice_data if voice_data is not None else voices
+        self._voices_loading: bool = provided_voice_data is None
+        self._voices_load_error: str | None = None
+        self._pending_voices_result: tuple[dict | None, str | None] | None = None
+        self._pending_assets_result: tuple[
+            Image.Image | None, Image.Image | None, Image.Image | None, Image.Image | None
+        ] | None = None
+        self._async_poll_job: str | None = None
+        self.voice_data = (
+            provided_voice_data
+            if provided_voice_data is not None
+            else {"voices": [], "slots": []}
+        )
         self.on_saved = on_saved
+        self._closed: bool = False
 
         self.title(f"皮肤设置 - {pack.name}")
         self.geometry("940x730")
@@ -148,9 +168,18 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         )
         self._playing_file: str | None = None
         self._play_timer: str | None = None
+        self._voice_search_job: str | None = None
         self._slot_widgets: dict[str, tuple[ctk.CTkFrame, ctk.CTkLabel, ctk.CTkLabel]] = {}
         self._voice_row_widgets: dict[str, tuple[ctk.CTkFrame, ctk.BooleanVar, ctk.CTkButton]] = {}
+        self._voice_row_pool: dict[str, dict] = {}
+        self._voice_pool_files: tuple[str, ...] = ()
+        self._voice_search_index: dict[str, str] = {}
+        self._voice_empty_lbl: ctk.CTkLabel | None = None
+        self._voice_editor_built: bool = False
+        self._voice_status_card: ctk.CTkFrame | None = None
+        self._voice_status_lbl: ctk.CTkLabel | None = None
         self._search_var = ctk.StringVar(value="")
+        self._rebuild_voice_search_index()
 
         self.current_section = (
             self.SECTION_VISUAL if self.has_visual else self.SECTION_VOICE
@@ -201,18 +230,16 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self._pending_spine_result: tuple[dict | None, str | None] | None = None
         self._cached_bg_key: tuple[int, int] | None = None
         self._cached_bg_dim: Image.Image | None = None
+        self._scene_overlay_cache: OrderedDict[tuple[str, int, int], Image.Image] = OrderedDict()
         self._spine_canvas_scale = 0.0
         self._spine_game_ppu = 0.0
         self._spine_hint_text = "左键拖动 · 滚轮缩放 · 方向键微调（右下角蓝框为游戏「开始 / PLAY」按钮参考区）"
         self._spine_hint_color = TEXT_MUTED
-        self._spine_bg_image: Image.Image | None = None
+
+        # Defer large image decoding to a background thread so the dialog opens instantaneously
         bg_path = spine_preview_background_path()
-        if bg_path.is_file():
-            try:
-                with Image.open(bg_path) as loaded_bg:
-                    self._spine_bg_image = loaded_bg.convert("RGBA")
-            except Exception:
-                self._spine_bg_image = None
+        self._spine_bg_path: Path | None = bg_path if bg_path.is_file() else None
+        self._spine_bg_image: Image.Image | None = None
 
         # Portrait state
         pt = placement["portrait"]
@@ -223,15 +250,16 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self.portrait_pop_out_var = ctk.BooleanVar(
             value=bool(pt.get("pop_out_top", self.portrait_default_pop_out))
         )
+        pt_path_raw = placement.get("portrait_path")
+        self._portrait_path: Path | None = (
+            Path(pt_path_raw) if pt_path_raw and Path(pt_path_raw).is_file() else None
+        )
         self._portrait_src: Image.Image | None = None
-        if placement["portrait_path"] and Path(placement["portrait_path"]).is_file():
-            with Image.open(placement["portrait_path"]) as loaded:
-                self._portrait_src = loaded.convert("RGBA")
+        bg_pt_raw = placement.get("portrait_background_path")
+        self._portrait_bg_path: Path | None = (
+            Path(bg_pt_raw) if bg_pt_raw and Path(bg_pt_raw).is_file() else None
+        )
         self._portrait_bg_src: Image.Image | None = None
-        bg_pt = placement.get("portrait_background_path")
-        if bg_pt and Path(bg_pt).is_file():
-            with Image.open(bg_pt) as loaded_pbg:
-                self._portrait_bg_src = loaded_pbg.convert("RGBA")
         # Live Spine portrait preview state (populated asynchronously when Spine finishes loading)
         self._live_portrait_rule: dict | None = None
         self._live_portrait_allowed_slots: set[str] | None = None
@@ -244,15 +272,32 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self.standing_x = float(st["offset_x"])
         self.standing_y = float(st["offset_y"])
         self.standing_scale = float(st["scale"])
+        st_path_raw = placement.get("standing_path")
+        self._standing_path: Path | None = (
+            Path(st_path_raw) if st_path_raw and Path(st_path_raw).is_file() else None
+        )
         self._standing_src: Image.Image | None = None
-        if placement["standing_path"] and Path(placement["standing_path"]).is_file():
-            with Image.open(placement["standing_path"]) as loaded:
-                self._standing_src = loaded.convert("RGBA")
+        self._assets_loading: bool = any(
+            p is not None
+            for p in (
+                self._spine_bg_path if placement.get("has_spine") else None,
+                self._portrait_path if placement.get("has_portrait") else None,
+                self._portrait_bg_path if placement.get("has_portrait") else None,
+                self._standing_path
+                if (placement.get("has_standing") and not placement.get("has_spine"))
+                else None,
+            )
+        )
 
-        # Drag / render state
+        # Drag / render state (single PhotoImage reuse + drag fast-preview refine)
         self._drag_origin: tuple[int, int, float, float] | None = None
+        self._is_dragging_canvas: bool = False
+        self._use_fast_preview: bool = False
+        self._hq_refine_job: str | None = None
         self._render_job: str | None = None
         self._canvas_photo: ImageTk.PhotoImage | None = None
+        self._canvas_photo_size: tuple[int, int] | None = None
+        self._canvas_image_id: int | None = None
         self._syncing_sliders = False
 
         # Snapshot initial state for unsaved-change detection
@@ -268,6 +313,10 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             if self.selected_slot:
                 self._select_slot(self.selected_slot)
         self._switch_section(self.current_section)
+        if self._assets_loading:
+            self._load_visual_assets_async()
+        if self._voices_loading:
+            self._load_voices_async()
         if placement["has_spine"]:
             self._load_spine_async()
 
@@ -642,6 +691,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             command=self._on_slider_x,
         )
         self.slider_x.grid(row=0, column=1, sticky="ew", pady=(12, 6))
+        self.slider_x.bind("<ButtonRelease-1>", self._on_slider_release, add="+")
         self.val_x_var = ctk.StringVar(value="0.0")
         self.entry_x = ctk.CTkEntry(
             ctrl_card,
@@ -671,6 +721,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             command=self._on_slider_y,
         )
         self.slider_y.grid(row=0, column=4, sticky="ew", pady=(12, 6))
+        self.slider_y.bind("<ButtonRelease-1>", self._on_slider_release, add="+")
         self.val_y_var = ctk.StringVar(value="0.0")
         self.entry_y = ctk.CTkEntry(
             ctrl_card,
@@ -701,6 +752,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             command=self._on_slider_scale,
         )
         self.slider_scale.grid(row=1, column=1, sticky="ew", pady=(4, 12))
+        self.slider_scale.bind("<ButtonRelease-1>", self._on_slider_release, add="+")
         self.val_scale_var = ctk.StringVar(value="1.00")
         self.entry_scale = ctk.CTkEntry(
             ctrl_card,
@@ -806,27 +858,48 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             command=self._choose_portrait_background,
         )
 
+    def _rebuild_voice_search_index(self) -> None:
+        self._voice_search_index = {
+            v.file: f"{v.title} {v.subtitle} {v.filename} {v.file}".casefold()
+            for v in self.voices
+        }
+
     def _build_voice_section(self) -> None:
         self.voice_frame = ctk.CTkFrame(self.section_container, fg_color="transparent")
         self.voice_frame.grid_rowconfigure(0, weight=1)
+        self.voice_frame.grid_columnconfigure(0, weight=1)
 
-        if not self.has_voices:
-            self.voice_frame.grid_columnconfigure(0, weight=1)
-            empty_card = ctk.CTkFrame(
-                self.voice_frame,
-                fg_color=BG_CARD,
-                border_width=1,
-                border_color=BORDER_SUBTLE,
-                corner_radius=12,
-            )
-            empty_card.grid(row=0, column=0, sticky="nsew")
-            ctk.CTkLabel(
-                empty_card,
-                text="该皮肤包不包含可配置的语音文件",
-                font=(FONT_FAMILY, 13),
-                text_color=TEXT_MUTED,
-            ).pack(expand=True)
+        self._voice_status_card = ctk.CTkFrame(
+            self.voice_frame,
+            fg_color=BG_CARD,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            corner_radius=12,
+        )
+        initial_msg = (
+            "正在加载语音列表..."
+            if self._voices_loading
+            else "该皮肤包不包含可配置的语音文件"
+        )
+        self._voice_status_lbl = ctk.CTkLabel(
+            self._voice_status_card,
+            text=initial_msg,
+            font=(FONT_FAMILY, 13),
+            text_color=TEXT_MUTED,
+        )
+        self._voice_status_lbl.pack(expand=True)
+
+        if self.has_voices:
+            self._ensure_voice_editor_ui()
+        else:
+            self._voice_status_card.grid(row=0, column=0, sticky="nsew")
+
+    def _ensure_voice_editor_ui(self) -> None:
+        if self._voice_editor_built:
             return
+        self._voice_editor_built = True
+        if self._voice_status_card is not None:
+            self._voice_status_card.grid_forget()
 
         self.voice_frame.grid_columnconfigure(0, weight=0, minsize=280)
         self.voice_frame.grid_columnconfigure(1, weight=1)
@@ -965,7 +1038,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             corner_radius=8,
         )
         self.search_entry.grid(row=0, column=0, sticky="ew", padx=(0, 10))
-        self._search_var.trace_add("write", lambda *_: self._render_voice_list(sort_checked_first=False))
+        self._search_var.trace_add("write", lambda *_: self._schedule_voice_search())
 
         self.slot_count_hint = ctk.CTkLabel(
             search_bar,
@@ -984,6 +1057,171 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         )
         self.voice_scroll.grid(row=2, column=0, sticky="nsew", padx=8, pady=(0, 10))
         self.voice_scroll.grid_columnconfigure(0, weight=1)
+
+    def _schedule_async_poll(self) -> None:
+        if self._closed or self._async_poll_job is not None:
+            return
+        if not (self._voices_loading or self._assets_loading):
+            return
+        try:
+            self._async_poll_job = self.after(25, self._poll_async_results)
+        except Exception:
+            self._async_poll_job = None
+
+    def _poll_async_results(self) -> None:
+        self._async_poll_job = None
+        if self._closed or not self.winfo_exists():
+            return
+        pending_voices = self._pending_voices_result
+        if pending_voices is not None:
+            self._pending_voices_result = None
+            data, err = pending_voices
+            self._on_voices_loaded(data, err)
+        pending_assets = self._pending_assets_result
+        if pending_assets is not None:
+            self._pending_assets_result = None
+            self._on_visual_assets_loaded(*pending_assets)
+        if not self._closed and (self._voices_loading or self._assets_loading):
+            self._schedule_async_poll()
+
+    def _load_voices_async(self) -> None:
+        self._voices_loading = True
+        self._voices_load_error = None
+        self._pending_voices_result = None
+        pack_id = self.pack.pack_id
+
+        def _worker() -> None:
+            try:
+                data = self.service.get_skin_voices(pack_id)
+            except Exception as exc:
+                get_logger().warning("Async voice load failed for %s: %s", pack_id, exc)
+                self._pending_voices_result = (None, str(exc))
+            else:
+                self._pending_voices_result = (data, None)
+            if not self._closed:
+                try:
+                    self.after(0, self._poll_async_results)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True, name="settings-voices").start()
+        self._schedule_async_poll()
+
+    def _on_voices_loaded(self, data: dict | None, error: str | None) -> None:
+        if self._closed or not self.winfo_exists():
+            return
+        self._voices_loading = False
+        if error is not None or data is None:
+            self._voices_load_error = error or "语音加载失败"
+            if self._voice_status_lbl is not None and self._voice_status_lbl.winfo_exists():
+                self._voice_status_lbl.configure(
+                    text=f"语音列表加载失败：{self._voices_load_error}",
+                    text_color=TAG_WARN_TEXT,
+                )
+            if self.current_section == self.SECTION_VOICE:
+                self.btn_reset_section.configure(state="disabled")
+            return
+
+        self.voice_data = data
+        self.voices = list(data.get("voices") or [])
+        self.has_voices = bool(self.voices)
+        self._voice_by_file = {v.file: v for v in self.voices}
+        self.slots = list(data.get("slots") or [])
+        self.slot_assignments = {
+            s["logical_slot"]: list(s.get("assigned_files") or [])
+            for s in self.slots
+        }
+        self.slot_defaults = {
+            s["logical_slot"]: list(s.get("default_files") or [])
+            for s in self.slots
+        }
+        self.selected_slot = self.slots[0]["logical_slot"] if self.slots else ""
+        self._rebuild_voice_search_index()
+
+        # Sync voice baseline without clobbering any visual edits already made by the user
+        self._saved_voices_snapshot = self._voices_snapshot()
+        self._initial_snapshot = (*self._initial_snapshot[:-1], self._saved_voices_snapshot)
+
+        if self.has_voices:
+            self._ensure_voice_editor_ui()
+            self._render_slot_list()
+            if self.selected_slot:
+                self._select_slot(self.selected_slot)
+        else:
+            if self._voice_status_lbl is not None and self._voice_status_lbl.winfo_exists():
+                self._voice_status_lbl.configure(
+                    text="该皮肤包不包含可配置的语音文件",
+                    text_color=TEXT_MUTED,
+                )
+
+        if self.current_section == self.SECTION_VOICE:
+            self.btn_reset_section.configure(
+                text="全部恢复默认",
+                state="normal" if self.has_voices else "disabled",
+            )
+
+    def _load_visual_assets_async(self) -> None:
+        spine_bg_path = self._spine_bg_path if self.placement.get("has_spine") else None
+        portrait_path = self._portrait_path if self.placement.get("has_portrait") else None
+        portrait_bg_path = self._portrait_bg_path if self.placement.get("has_portrait") else None
+        standing_path = (
+            self._standing_path
+            if (self.placement.get("has_standing") and not self.placement.get("has_spine"))
+            else None
+        )
+
+        def _decode_rgba(path: Path | None) -> Image.Image | None:
+            if path is None or not path.is_file():
+                return None
+            try:
+                with Image.open(path) as loaded:
+                    return loaded.convert("RGBA")
+            except Exception:
+                return None
+
+        def _worker() -> None:
+            spine_bg = _decode_rgba(spine_bg_path)
+            portrait_src = _decode_rgba(portrait_path)
+            portrait_bg = _decode_rgba(portrait_bg_path)
+            standing_src = _decode_rgba(standing_path)
+            self._pending_assets_result = (spine_bg, portrait_src, portrait_bg, standing_src)
+            if not self._closed:
+                try:
+                    self.after(0, self._poll_async_results)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True, name="settings-assets").start()
+        self._schedule_async_poll()
+
+    def _on_visual_assets_loaded(
+        self,
+        spine_bg: Image.Image | None,
+        portrait_src: Image.Image | None,
+        portrait_bg: Image.Image | None,
+        standing_src: Image.Image | None,
+    ) -> None:
+        if self._closed or not self.winfo_exists():
+            return
+        self._assets_loading = False
+        if spine_bg is not None and self._spine_bg_image is None:
+            self._spine_bg_image = spine_bg
+            self._cached_bg_key = None
+            self._cached_bg_dim = None
+            if self._gl_renderer is not None and hasattr(self._gl_renderer, "set_background"):
+                try:
+                    self._gl_renderer.set_background(spine_bg)
+                except Exception:
+                    pass
+        if portrait_src is not None and self._portrait_src is None:
+            self._portrait_src = portrait_src
+        if portrait_bg is not None and self._portrait_bg_version == 0 and self._portrait_bg_src is None:
+            self._portrait_bg_src = portrait_bg
+            self._portrait_layers_cache_key = None
+        if standing_src is not None and self._standing_src is None:
+            self._standing_src = standing_src
+        if self.has_visual and self.current_section == self.SECTION_VISUAL:
+            self._schedule_render()
 
     def _bind_keyboard_nudge(self) -> None:
         self.bind("<Left>", lambda e: self._nudge_from_key(-1.0, 0.0, e))
@@ -1054,21 +1292,24 @@ class SkinSettingsDialog(ctk.CTkToplevel):
     # ---- Spine Async Loading & Live Animation ----------------------------
 
     def destroy(self) -> None:
+        self._closed = True
         self._stop_audio()
         self._stop_spinner()
         self._stop_anim_loop()
-        if self._live_status_job is not None:
-            try:
-                self.after_cancel(self._live_status_job)
-            except Exception:
-                pass
-            self._live_status_job = None
-        if self._render_job is not None:
-            try:
-                self.after_cancel(self._render_job)
-            except Exception:
-                pass
-            self._render_job = None
+        for job_attr in (
+            "_live_status_job",
+            "_render_job",
+            "_voice_search_job",
+            "_hq_refine_job",
+            "_async_poll_job",
+        ):
+            job = getattr(self, job_attr, None)
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, job_attr, None)
         if self._gl_renderer is not None:
             try:
                 self._gl_renderer.close()
@@ -1125,13 +1366,14 @@ class SkinSettingsDialog(ctk.CTkToplevel):
     def _start_anim_loop(self) -> None:
         self._stop_anim_loop()
         if (
-            not self._is_live_spine_tab_active()
+            self._closed
+            or not self._is_live_spine_tab_active()
             or not self._spine_playing
             or self.current_section != self.SECTION_VISUAL
         ):
             return
         self._spine_last_tick = time.perf_counter()
-        self._anim_job = self.after(33, self._tick_anim)
+        self._anim_job = self.after(self._ANIM_FRAME_INTERVAL_MS, self._tick_anim)
 
     def _stop_anim_loop(self) -> None:
         if self._anim_job is not None:
@@ -1144,24 +1386,36 @@ class SkinSettingsDialog(ctk.CTkToplevel):
     def _tick_anim(self) -> None:
         self._anim_job = None
         if (
-            not self.winfo_exists()
+            self._closed
+            or not self.winfo_exists()
             or not self._is_live_spine_tab_active()
             or not self._spine_playing
             or self.current_section != self.SECTION_VISUAL
         ):
             return
-        now = time.perf_counter()
-        dt = max(0.0, min(now - self._spine_last_tick, 0.1))
-        self._spine_last_tick = now
+        try:
+            if self.state() == "iconic":
+                # Minimized: slow poll without rendering until restored
+                self._spine_last_tick = time.perf_counter()
+                self._anim_job = self.after(250, self._tick_anim)
+                return
+        except Exception:
+            pass
+        tick_start = time.perf_counter()
+        dt = max(0.0, min(tick_start - self._spine_last_tick, 0.1))
+        self._spine_last_tick = tick_start
         self._spine_anim_elapsed += dt
         self._render_preview()
         if (
-            self.winfo_exists()
+            not self._closed
+            and self.winfo_exists()
             and self._spine_playing
             and self.current_section == self.SECTION_VISUAL
             and self._is_live_spine_tab_active()
         ):
-            self._anim_job = self.after(33, self._tick_anim)
+            elapsed_ms = (time.perf_counter() - tick_start) * 1000.0
+            next_delay = max(16, int(self._ANIM_FRAME_INTERVAL_MS - elapsed_ms))
+            self._anim_job = self.after(next_delay, self._tick_anim)
 
     def _toggle_play(self) -> None:
         self._spine_playing = not self._spine_playing
@@ -1449,6 +1703,8 @@ class SkinSettingsDialog(ctk.CTkToplevel):
 
     def _switch_tab(self, tab: str) -> None:
         self.current_tab = tab
+        self._cancel_hq_refine()
+        self._use_fast_preview = False
         self._sync_controls_from_state()
         if tab == self.TAB_SPINE:
             self.chk_portrait_pop_out.grid_forget()
@@ -1557,12 +1813,51 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self._sync_controls_from_state()
         self._schedule_render()
 
+    def _is_static_preview_tab(self) -> bool:
+        if self.current_tab == self.TAB_PORTRAIT:
+            return not self._has_live_spine_portrait()
+        return self.current_tab == self.TAB_STANDING
+
+    def _cancel_hq_refine(self) -> None:
+        if self._hq_refine_job is not None:
+            try:
+                self.after_cancel(self._hq_refine_job)
+            except Exception:
+                pass
+            self._hq_refine_job = None
+
+    def _schedule_hq_refine(self) -> None:
+        self._cancel_hq_refine()
+        if self._closed or not self.winfo_exists():
+            return
+        self._hq_refine_job = self.after(self._HQ_REFINE_DEBOUNCE_MS, self._run_hq_refine)
+
+    def _run_hq_refine(self) -> None:
+        self._hq_refine_job = None
+        if self._closed or not self.winfo_exists() or self._is_dragging_canvas:
+            return
+        if self._use_fast_preview:
+            self._use_fast_preview = False
+            self._render_preview()
+
+    def _begin_fast_preview_interaction(self) -> None:
+        if self._is_static_preview_tab():
+            self._use_fast_preview = True
+            self._schedule_hq_refine()
+
+    def _on_slider_release(self, _event: tk.Event | None = None) -> None:
+        if self._use_fast_preview and not self._is_dragging_canvas:
+            self._cancel_hq_refine()
+            self._use_fast_preview = False
+            self._schedule_render()
+
     def _on_slider_x(self, value: float) -> None:
         if self._syncing_sliders:
             return
         _x, y, s = self._get_active_values()
         self._set_active_values(float(value), y, s)
         self.val_x_var.set(f"{self._get_active_values()[0]:.1f}")
+        self._begin_fast_preview_interaction()
         self._schedule_render()
 
     def _on_slider_y(self, value: float) -> None:
@@ -1571,6 +1866,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         x, _y, s = self._get_active_values()
         self._set_active_values(x, float(value), s)
         self.val_y_var.set(f"{self._get_active_values()[1]:.1f}")
+        self._begin_fast_preview_interaction()
         self._schedule_render()
 
     def _on_slider_scale(self, value: float) -> None:
@@ -1579,6 +1875,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         x, y, _s = self._get_active_values()
         self._set_active_values(x, y, float(value))
         self.val_scale_var.set(f"{self._get_active_values()[2]:.2f}")
+        self._begin_fast_preview_interaction()
         self._schedule_render()
 
     def _on_anim_changed(self, value: str) -> None:
@@ -1638,6 +1935,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self.canvas.focus_set()
         x, y, _s = self._get_active_values()
         self._drag_origin = (event.x, event.y, x, y)
+        self._is_dragging_canvas = True
 
     def _on_drag_move(self, event: tk.Event) -> None:
         if self._drag_origin is None:
@@ -1668,10 +1966,16 @@ class SkinSettingsDialog(ctk.CTkToplevel):
 
         self._set_active_values(nx, ny, cur_scale)
         self._sync_controls_from_state()
+        self._begin_fast_preview_interaction()
         self._schedule_render()
 
     def _on_drag_end(self, _event: tk.Event) -> None:
         self._drag_origin = None
+        self._is_dragging_canvas = False
+        if self._use_fast_preview:
+            self._cancel_hq_refine()
+            self._use_fast_preview = False
+            self._schedule_render()
 
     def _on_mouse_wheel(self, event: tk.Event) -> None:
         if not window_under_screen_point_belongs_to(self.canvas, int(event.x_root), int(event.y_root)):
@@ -1680,6 +1984,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         x, y, s = self._get_active_values()
         self._set_active_values(x, y, s + step)
         self._sync_controls_from_state()
+        self._begin_fast_preview_interaction()
         self._schedule_render()
 
     # ---- Preview Rendering -----------------------------------------------
@@ -1698,9 +2003,33 @@ class SkinSettingsDialog(ctk.CTkToplevel):
                 pass
         self._render_job = self.after(20, self._render_preview)
 
+    def _present_frame_to_canvas(self, frame: Image.Image) -> None:
+        """Present ``frame`` onto ``self.canvas`` reusing a single persistent PhotoImage & canvas item."""
+        if (
+            self._canvas_photo is not None
+            and self._canvas_photo_size == frame.size
+            and self._canvas_image_id is not None
+        ):
+            self._canvas_photo.paste(frame)
+            return
+
+        self._canvas_photo = ImageTk.PhotoImage(frame)
+        self._canvas_photo_size = frame.size
+        if self._canvas_image_id is not None:
+            self.canvas.itemconfigure(self._canvas_image_id, image=self._canvas_photo)
+        else:
+            self._canvas_image_id = self.canvas.create_image(
+                0, 0, image=self._canvas_photo, anchor="nw"
+            )
+
     def _render_preview(self) -> None:
         self._render_job = None
-        if not self.winfo_exists() or not self.has_visual or self.current_section != self.SECTION_VISUAL:
+        if (
+            self._closed
+            or not self.winfo_exists()
+            or not self.has_visual
+            or self.current_section != self.SECTION_VISUAL
+        ):
             return
         w = max(1, self.canvas.winfo_width())
         h = max(1, self.canvas.winfo_height())
@@ -1714,9 +2043,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         else:
             frame = self._build_standing_frame(w, h)
 
-        self._canvas_photo = ImageTk.PhotoImage(frame)
-        self.canvas.delete("all")
-        self.canvas.create_image(0, 0, image=self._canvas_photo, anchor="nw")
+        self._present_frame_to_canvas(frame)
 
     def _draw_loading_spinner(self, frame: Image.Image) -> None:
         w, h = frame.size
@@ -1851,10 +2178,31 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             iy = round(root_y - pose.max_y * game_ppu * frame_scale)
             frame.alpha_composite(pose_img, (ix, iy))
 
-        draw = ImageDraw.Draw(frame, "RGBA")
-        if self.spine_scene in (self.SCENE_BASE_KEY, "MainMenu"):
-            rcx = ox + READY_CENTER_X * frame_scale
-            rcy = oy + (REFERENCE_HEIGHT - READY_CENTER_Y) * frame_scale
+        overlay = self._get_scene_reference_overlay(self.spine_scene, display_w, display_h)
+        if overlay is not None:
+            frame.alpha_composite(overlay, (ox, oy))
+        return frame
+
+    def _get_scene_reference_overlay(
+        self, scene_key: str, display_w: int, display_h: int
+    ) -> Image.Image | None:
+        """Return a cached transparent RGBA reference guide for one of the 5 Spine preview scenes."""
+        if display_w <= 0 or display_h <= 0:
+            return None
+        norm_key = "MainMenu" if scene_key in (self.SCENE_BASE_KEY, "MainMenu") else scene_key
+        cache_key = (norm_key, int(display_w), int(display_h))
+        cached = self._scene_overlay_cache.get(cache_key)
+        if cached is not None:
+            self._scene_overlay_cache.move_to_end(cache_key)
+            return cached
+
+        frame_scale = display_w / REFERENCE_WIDTH
+        overlay = Image.new("RGBA", (display_w, display_h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay, "RGBA")
+
+        if norm_key == "MainMenu":
+            rcx = READY_CENTER_X * frame_scale
+            rcy = (REFERENCE_HEIGHT - READY_CENTER_Y) * frame_scale
             rw = READY_WIDTH * frame_scale
             rh = READY_HEIGHT * frame_scale
             draw.rounded_rectangle(
@@ -1871,30 +2219,29 @@ class SkinSettingsDialog(ctk.CTkToplevel):
                 font=pil_font(max(12, round(16 * frame_scale * 4))),
                 fill=(255, 255, 255, 240),
             )
-        elif self.spine_scene == "PvpScreen":
-            mid_x = ox + display_w / 2
+        elif norm_key == "PvpScreen":
+            mid_x = display_w / 2
             draw.line(
-                [(mid_x, oy), (mid_x, oy + display_h)],
+                [(mid_x, 0), (mid_x, display_h)],
                 fill=(255, 207, 91, 180),
                 width=max(2, round(5 * frame_scale)),
             )
             draw.rounded_rectangle(
-                (mid_x + 12, oy + 12, ox + display_w - 12, oy + display_h - 12),
+                (mid_x + 12, 12, display_w - 12, display_h - 12),
                 radius=10,
                 fill=(15, 20, 30, 120),
                 outline=(120, 140, 175, 110),
                 width=1,
             )
             draw.text(
-                (ox + display_w * 0.75, oy + display_h * 0.5),
+                (display_w * 0.75, display_h * 0.5),
                 "对手区域",
                 anchor="mm",
                 font=pil_font(max(12, round(16 * frame_scale * 4))),
                 fill=(180, 195, 220, 180),
             )
-            # Bottom-left player nameplate reference
-            nx = ox + display_w * 0.24
-            ny = oy + display_h * 0.79
+            nx = display_w * 0.24
+            ny = display_h * 0.79
             nw = display_w * 0.22
             nh = display_h * 0.11
             draw.rounded_rectangle(
@@ -1911,9 +2258,9 @@ class SkinSettingsDialog(ctk.CTkToplevel):
                 font=pil_font(max(11, round(13 * frame_scale * 4))),
                 fill=(255, 226, 150, 230),
             )
-        elif self.spine_scene == "EndOfDayScreen":
-            cx = ox + display_w * 0.74
-            cy = oy + display_h * 0.48
+        elif norm_key == "EndOfDayScreen":
+            cx = display_w * 0.74
+            cy = display_h * 0.48
             rad = display_h * 0.18
             draw.ellipse(
                 (cx - rad, cy - rad, cx + rad, cy + rad),
@@ -1928,11 +2275,11 @@ class SkinSettingsDialog(ctk.CTkToplevel):
                 font=pil_font(max(13, round(18 * frame_scale * 4))),
                 fill=(235, 225, 255, 235),
             )
-        elif self.spine_scene == "EndOfGameScreen":
-            px0 = ox + display_w * 0.30
-            py0 = oy + display_h * 0.24
-            px1 = ox + display_w * 0.94
-            py1 = oy + display_h * 0.78
+        elif norm_key == "EndOfGameScreen":
+            px0 = display_w * 0.30
+            py0 = display_h * 0.24
+            px1 = display_w * 0.94
+            py1 = display_h * 0.78
             draw.rounded_rectangle(
                 (px0, py0, px1, py1),
                 radius=12,
@@ -1947,11 +2294,11 @@ class SkinSettingsDialog(ctk.CTkToplevel):
                 font=pil_font(max(12, round(16 * frame_scale * 4))),
                 fill=(210, 222, 245, 200),
             )
-        elif self.spine_scene == "CollectionsScreen":
-            px0 = ox + display_w * 0.62
-            py0 = oy + display_h * 0.16
-            px1 = ox + display_w * 0.95
-            py1 = oy + display_h * 0.86
+        elif norm_key == "CollectionsScreen":
+            px0 = display_w * 0.62
+            py0 = display_h * 0.16
+            px1 = display_w * 0.95
+            py1 = display_h * 0.86
             draw.rounded_rectangle(
                 (px0, py0, px1, py1),
                 radius=12,
@@ -1966,7 +2313,13 @@ class SkinSettingsDialog(ctk.CTkToplevel):
                 font=pil_font(max(12, round(15 * frame_scale * 4))),
                 fill=(200, 215, 240, 190),
             )
-        return frame
+        else:
+            return None
+
+        self._scene_overlay_cache[cache_key] = overlay
+        while len(self._scene_overlay_cache) > self._MAX_SCENE_OVERLAY_CACHE:
+            self._scene_overlay_cache.popitem(last=False)
+        return overlay
 
     def _build_portrait_frame(self, width: int, height: int) -> Image.Image:
         frame = Image.new("RGBA", (width, height), (17, 21, 28, 255))
@@ -2012,6 +2365,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
                 pixels_per_spine_unit=ppu,
                 bg_rect=(0, 0, side, side),
                 use_custom_bg=True,
+                copy=False,
             )
             ghost_bg = Image.blend(underlay, gl_img, 0.22)
             preview = Image.composite(gl_img, ghost_bg, clip_mask)
@@ -2026,6 +2380,15 @@ class SkinSettingsDialog(ctk.CTkToplevel):
 
         src_img = self._portrait_src
         if src_img is None:
+            if self._assets_loading:
+                draw = ImageDraw.Draw(frame, "RGBA")
+                draw.text(
+                    (width / 2, height / 2),
+                    "正在加载头像预览…",
+                    anchor="mm",
+                    font=pil_font(13),
+                    fill=(180, 195, 220, 220),
+                )
             return frame
         preview = render_portrait_preview_with_frame(
             src_img,
@@ -2035,6 +2398,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             preview_size=side,
             pop_out_top=bool(self.portrait_pop_out_var.get()),
             background_image=self._portrait_bg_src,
+            fast_preview=self._use_fast_preview,
         )
         frame.alpha_composite(preview, ((width - side) // 2, (height - side) // 2))
         return frame
@@ -2042,6 +2406,15 @@ class SkinSettingsDialog(ctk.CTkToplevel):
     def _build_standing_frame(self, width: int, height: int) -> Image.Image:
         frame = Image.new("RGBA", (width, height), (17, 21, 28, 255))
         if self._standing_src is None:
+            if self._assets_loading:
+                draw = ImageDraw.Draw(frame, "RGBA")
+                draw.text(
+                    (width / 2, height / 2),
+                    "正在加载立绘预览…",
+                    anchor="mm",
+                    font=pil_font(13),
+                    fill=(180, 195, 220, 220),
+                )
             return frame
         pw = max(120, min(width - 16, round((height - 16) * 0.8)))
         ph = max(120, height - 16)
@@ -2051,6 +2424,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             offset_y=self.standing_y,
             scale=self.standing_scale,
             preview_size=(pw, ph),
+            fast_preview=self._use_fast_preview,
         )
         frame.alpha_composite(preview, ((width - pw) // 2, (height - ph) // 2))
         return frame
@@ -2071,15 +2445,20 @@ class SkinSettingsDialog(ctk.CTkToplevel):
                 pass
         prev = self._playing_file
         self._playing_file = None
-        if prev and prev in self._voice_row_widgets and self.winfo_exists():
-            try:
-                self._voice_row_widgets[prev][2].configure(
-                    text="▶ 试听",
-                    fg_color=BG_CARD,
-                    text_color=TEXT_SECONDARY,
-                )
-            except Exception:
-                pass
+        if prev:
+            pool_entry = self._voice_row_pool.get(prev)
+            if pool_entry is not None:
+                pool_entry["playing"] = False
+            if prev in self._voice_row_widgets and self.winfo_exists():
+                try:
+                    self._voice_row_widgets[prev][2].configure(
+                        text="▶ 试听",
+                        fg_color=BG_CARD,
+                        hover_color=BG_CARD_HOVER,
+                        text_color=TEXT_SECONDARY,
+                    )
+                except Exception:
+                    pass
 
     def _toggle_preview_audio(self, rel_file: str) -> None:
         if self._playing_file == rel_file:
@@ -2102,10 +2481,14 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             return
 
         self._playing_file = rel_file
+        pool_entry = self._voice_row_pool.get(rel_file)
+        if pool_entry is not None:
+            pool_entry["playing"] = True
         if rel_file in self._voice_row_widgets:
             self._voice_row_widgets[rel_file][2].configure(
                 text="■ 停止",
                 fg_color=ACCENT_BLUE,
+                hover_color=ACCENT_BLUE_HOVER,
                 text_color="#FFFFFF",
             )
         ms = max(600, int(((voice.duration_sec or 3.0) + 0.2) * 1000))
@@ -2219,52 +2602,48 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self._update_summary_badges()
         self._render_voice_list(sort_checked_first=True)
 
-    def _render_voice_list(self, *, sort_checked_first: bool = True) -> None:
-        if not self.has_voices:
+    def _schedule_voice_search(self) -> None:
+        if self._closed or not self.has_voices:
             return
+        if self._voice_search_job is not None:
+            try:
+                self.after_cancel(self._voice_search_job)
+            except Exception:
+                pass
+        self._voice_search_job = self.after(
+            self._VOICE_SEARCH_DEBOUNCE_MS, self._flush_voice_search
+        )
+
+    def _flush_voice_search(self) -> None:
+        self._voice_search_job = None
+        if self._closed or not self.winfo_exists():
+            return
+        self._render_voice_list(sort_checked_first=False)
+
+    def _ensure_voice_row_pool(self) -> None:
+        """Create and cache voice row widgets once per voice collection; only rebuild if voices changed."""
+        files_sig = tuple(v.file for v in self.voices)
+        if self._voice_pool_files == files_sig and len(self._voice_row_pool) == len(self.voices):
+            return
+
         for child in self.voice_scroll.winfo_children():
             child.destroy()
+        self._voice_row_pool.clear()
         self._voice_row_widgets.clear()
+        self._voice_empty_lbl = None
+        self._voice_pool_files = files_sig
 
-        query = self._search_var.get().strip().casefold()
-        assigned_set = set(self.slot_assignments.get(self.selected_slot, []))
-
-        filtered = [
-            v
-            for v in self.voices
-            if not query
-            or query in v.title.casefold()
-            or query in v.subtitle.casefold()
-            or query in v.filename.casefold()
-            or query in v.file.casefold()
-        ]
-        if sort_checked_first:
-            filtered.sort(
-                key=lambda v: (v.file not in assigned_set, v.title.casefold(), v.file.casefold())
-            )
-
-        if not filtered:
-            ctk.CTkLabel(
-                self.voice_scroll,
-                text="未找到匹配的语音文件",
-                font=(FONT_FAMILY, 12),
-                text_color=TEXT_MUTED,
-            ).grid(row=0, column=0, pady=36)
-            return
-
-        for idx, voice in enumerate(filtered):
-            checked = voice.file in assigned_set
+        for voice in self.voices:
             row = ctk.CTkFrame(
                 self.voice_scroll,
-                fg_color=BG_DROP_ACTIVE if checked else BG_DROP,
+                fg_color=BG_DROP,
                 border_width=1,
-                border_color=BORDER_ACCENT if checked else BORDER_SUBTLE,
+                border_color=BORDER_SUBTLE,
                 corner_radius=8,
             )
-            row.grid(row=idx, column=0, sticky="ew", padx=2, pady=3)
             row.grid_columnconfigure(1, weight=1)
 
-            var = ctk.BooleanVar(value=checked)
+            var = ctk.BooleanVar(value=False)
             cb = ctk.CTkCheckBox(
                 row,
                 text="",
@@ -2283,13 +2662,14 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             info_box.grid(row=0, column=1, sticky="ew", pady=6)
 
             dur_str = f"  ({voice.duration_sec:.1f}s)" if voice.duration_sec is not None else ""
-            ctk.CTkLabel(
+            title_lbl = ctk.CTkLabel(
                 info_box,
                 text=f"{voice.title}{dur_str}",
-                font=(FONT_FAMILY, 11, "bold" if checked else "normal"),
+                font=(FONT_FAMILY, 11, "normal"),
                 text_color=TEXT_PRIMARY,
                 anchor="w",
-            ).pack(fill="x", anchor="w")
+            )
+            title_lbl.pack(fill="x", anchor="w")
 
             sub_text = voice.subtitle or voice.file
             if sub_text and sub_text != voice.title:
@@ -2301,24 +2681,101 @@ class SkinSettingsDialog(ctk.CTkToplevel):
                     anchor="w",
                 ).pack(fill="x", anchor="w")
 
-            is_playing = self._playing_file == voice.file
             play_btn = ctk.CTkButton(
                 row,
-                text="■ 停止" if is_playing else "▶ 试听",
+                text="▶ 试听",
                 width=64,
                 height=26,
                 font=(FONT_FAMILY, 10, "bold"),
-                fg_color=ACCENT_BLUE if is_playing else BG_CARD,
-                hover_color=ACCENT_BLUE_HOVER if is_playing else BG_CARD_HOVER,
+                fg_color=BG_CARD,
+                hover_color=BG_CARD_HOVER,
                 border_width=1,
                 border_color=BORDER_SUBTLE,
-                text_color="#FFFFFF" if is_playing else TEXT_SECONDARY,
+                text_color=TEXT_SECONDARY,
                 corner_radius=6,
                 command=lambda f=voice.file: self._toggle_preview_audio(f),
             )
             play_btn.grid(row=0, column=2, padx=(6, 10), pady=8, sticky="e")
 
+            self._voice_row_pool[voice.file] = {
+                "row": row,
+                "var": var,
+                "title_lbl": title_lbl,
+                "play_btn": play_btn,
+                "checked": False,
+                "playing": False,
+                "grid_row": None,
+            }
             self._voice_row_widgets[voice.file] = (row, var, play_btn)
+
+    def _render_voice_list(self, *, sort_checked_first: bool = True) -> None:
+        if not self.has_voices or not self._voice_editor_built:
+            return
+        self._ensure_voice_row_pool()
+
+        query = self._search_var.get().strip().casefold()
+        assigned_set = set(self.slot_assignments.get(self.selected_slot, []))
+
+        if query:
+            filtered = [
+                v for v in self.voices if query in self._voice_search_index.get(v.file, "")
+            ]
+        else:
+            filtered = list(self.voices)
+        if sort_checked_first:
+            filtered.sort(
+                key=lambda v: (v.file not in assigned_set, v.title.casefold(), v.file.casefold())
+            )
+
+        visible_files = {v.file for v in filtered}
+        for rel_file, entry in self._voice_row_pool.items():
+            if rel_file not in visible_files and entry["grid_row"] is not None:
+                entry["row"].grid_forget()
+                entry["grid_row"] = None
+
+        if not filtered:
+            if self._voice_empty_lbl is None or not self._voice_empty_lbl.winfo_exists():
+                self._voice_empty_lbl = ctk.CTkLabel(
+                    self.voice_scroll,
+                    text="未找到匹配的语音文件",
+                    font=(FONT_FAMILY, 12),
+                    text_color=TEXT_MUTED,
+                )
+            self._voice_empty_lbl.grid(row=0, column=0, pady=36)
+            return
+
+        if self._voice_empty_lbl is not None and self._voice_empty_lbl.winfo_exists():
+            self._voice_empty_lbl.grid_forget()
+
+        for idx, voice in enumerate(filtered):
+            entry = self._voice_row_pool[voice.file]
+            checked = voice.file in assigned_set
+            is_playing = self._playing_file == voice.file
+
+            if entry["checked"] != checked:
+                entry["checked"] = checked
+                if bool(entry["var"].get()) != checked:
+                    entry["var"].set(checked)
+                entry["row"].configure(
+                    fg_color=BG_DROP_ACTIVE if checked else BG_DROP,
+                    border_color=BORDER_ACCENT if checked else BORDER_SUBTLE,
+                )
+                entry["title_lbl"].configure(
+                    font=(FONT_FAMILY, 11, "bold" if checked else "normal")
+                )
+
+            if entry["playing"] != is_playing:
+                entry["playing"] = is_playing
+                entry["play_btn"].configure(
+                    text="■ 停止" if is_playing else "▶ 试听",
+                    fg_color=ACCENT_BLUE if is_playing else BG_CARD,
+                    hover_color=ACCENT_BLUE_HOVER if is_playing else BG_CARD_HOVER,
+                    text_color="#FFFFFF" if is_playing else TEXT_SECONDARY,
+                )
+
+            if entry["grid_row"] != idx:
+                entry["row"].grid(row=idx, column=0, sticky="ew", padx=2, pady=3)
+                entry["grid_row"] = idx
 
     def _on_voice_toggled(self, rel_file: str, selected: bool) -> None:
         cur = list(self.slot_assignments.get(self.selected_slot, []))
@@ -2329,7 +2786,17 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             cur = [f for f in cur if f != rel_file]
         self.slot_assignments[self.selected_slot] = cur
 
-        if rel_file in self._voice_row_widgets:
+        pool_entry = self._voice_row_pool.get(rel_file)
+        if pool_entry is not None:
+            pool_entry["checked"] = selected
+            pool_entry["row"].configure(
+                fg_color=BG_DROP_ACTIVE if selected else BG_DROP,
+                border_color=BORDER_ACCENT if selected else BORDER_SUBTLE,
+            )
+            pool_entry["title_lbl"].configure(
+                font=(FONT_FAMILY, 11, "bold" if selected else "normal")
+            )
+        elif rel_file in self._voice_row_widgets:
             row, _var, _btn = self._voice_row_widgets[rel_file]
             row.configure(
                 fg_color=BG_DROP_ACTIVE if selected else BG_DROP,

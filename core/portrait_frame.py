@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
 from pathlib import Path
+import threading
+import weakref
 
 from PIL import Image, ImageChops, ImageDraw
 
@@ -17,6 +20,146 @@ INNER_BOTTOM = 938.0
 ARCH_SHOULDER_Y = 278.0
 ARCH_PEAK_Y = 168.0
 BOTTOM_CORNER_RADIUS = 18.0
+
+_GHOST_ALPHA_LUT = tuple(int(a * 0.22) for a in range(256))
+
+_MAX_MASK_CACHE = 32
+_MAX_CHECKER_CACHE = 32
+_MAX_FRAME_LAYERS_CACHE = 32
+_MAX_BG_CACHE = 16
+
+_CACHE_LOCK = threading.RLock()
+_CHECKER_CACHE: OrderedDict[tuple[int, int], Image.Image] = OrderedDict()
+_ARCH_MASK_CACHE: OrderedDict[tuple[int, int, int], Image.Image] = OrderedDict()
+_OPEN_TOP_MASK_CACHE: OrderedDict[tuple[int, int, int], Image.Image] = OrderedDict()
+_FRAME_OVERLAY_CACHE: OrderedDict[tuple[int, bool], Image.Image] = OrderedDict()
+_FRAME_LAYERS_CACHE: OrderedDict[
+    tuple[int, bool, bool], tuple[Image.Image, Image.Image, Image.Image | None]
+] = OrderedDict()
+_BG_CLIPPED_CACHE: OrderedDict[
+    tuple[int, int, tuple[int, int]], tuple[weakref.ReferenceType, Image.Image]
+] = OrderedDict()
+_CACHE_STATS: dict[str, int] = {
+    "checker_hits": 0,
+    "checker_misses": 0,
+    "mask_hits": 0,
+    "mask_misses": 0,
+    "frame_layers_hits": 0,
+    "frame_layers_misses": 0,
+    "bg_hits": 0,
+    "bg_misses": 0,
+}
+
+
+def clear_portrait_frame_caches() -> None:
+    """Clear all bounded portrait/frame layer caches and reset statistics."""
+    with _CACHE_LOCK:
+        _CHECKER_CACHE.clear()
+        _ARCH_MASK_CACHE.clear()
+        _OPEN_TOP_MASK_CACHE.clear()
+        _FRAME_OVERLAY_CACHE.clear()
+        _FRAME_LAYERS_CACHE.clear()
+        _BG_CLIPPED_CACHE.clear()
+        for k in _CACHE_STATS:
+            _CACHE_STATS[k] = 0
+
+
+def get_portrait_frame_cache_stats() -> dict[str, int]:
+    """Return a snapshot of cache hit/miss counters and current entry counts."""
+    with _CACHE_LOCK:
+        stats = dict(_CACHE_STATS)
+        stats["checker_entries"] = len(_CHECKER_CACHE)
+        stats["arch_mask_entries"] = len(_ARCH_MASK_CACHE)
+        stats["open_top_mask_entries"] = len(_OPEN_TOP_MASK_CACHE)
+        stats["frame_layers_entries"] = len(_FRAME_LAYERS_CACHE)
+        stats["bg_entries"] = len(_BG_CLIPPED_CACHE)
+        return stats
+
+
+def _lru_put(cache: OrderedDict, key, value, maxsize: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > maxsize:
+        cache.popitem(last=False)
+
+
+def _get_checkerboard(width: int, height: int) -> Image.Image:
+    """Return a cached opaque dark checkerboard RGBA image (read-only; callers must copy before mutating)."""
+    key = (int(width), int(height))
+    with _CACHE_LOCK:
+        cached = _CHECKER_CACHE.get(key)
+        if cached is not None:
+            _CHECKER_CACHE.move_to_end(key)
+            _CACHE_STATS["checker_hits"] += 1
+            return cached
+        _CACHE_STATS["checker_misses"] += 1
+
+    img = Image.new("RGBA", key, (19, 24, 34, 255))
+    draw = ImageDraw.Draw(img, "RGBA")
+    tile = 16
+    for y in range(0, key[1], tile):
+        for x in range(0, key[0], tile):
+            if ((x // tile) + (y // tile)) % 2:
+                draw.rectangle([x, y, x + tile, y + tile], fill=(24, 30, 42, 255))
+
+    with _CACHE_LOCK:
+        _lru_put(_CHECKER_CACHE, key, img, _MAX_CHECKER_CACHE)
+    return img
+
+
+def _get_frame_overlay(preview_size: int, *, pop_out_top: bool) -> Image.Image:
+    """Return a cached transparent RGBA image containing only the gold arch outline."""
+    key = (int(preview_size), bool(pop_out_top))
+    with _CACHE_LOCK:
+        cached = _FRAME_OVERLAY_CACHE.get(key)
+        if cached is not None:
+            _FRAME_OVERLAY_CACHE.move_to_end(key)
+            return cached
+
+    overlay = Image.new("RGBA", (key[0], key[0]), (0, 0, 0, 0))
+    pts = _arch_outline_points(float(key[0]), float(key[0]))
+    pts.append(pts[0])
+    odraw = ImageDraw.Draw(overlay, "RGBA")
+    if pop_out_top:
+        odraw.line(pts, fill=(180, 108, 12, 235), width=7)
+        odraw.line(pts, fill=(245, 168, 28, 245), width=3)
+    else:
+        odraw.line(pts, fill=(245, 158, 11, 230), width=3)
+
+    with _CACHE_LOCK:
+        _lru_put(_FRAME_OVERLAY_CACHE, key, overlay, _MAX_FRAME_LAYERS_CACHE)
+    return overlay
+
+
+def _get_clipped_background(
+    background_image: Image.Image,
+    preview_size: int,
+    arch_mask: Image.Image,
+) -> Image.Image:
+    """Return a cached arch-clipped background resized to (preview_size, preview_size)."""
+    key = (id(background_image), int(preview_size), background_image.size)
+    with _CACHE_LOCK:
+        entry = _BG_CLIPPED_CACHE.get(key)
+        if entry is not None:
+            ref, cached_img = entry
+            if ref() is background_image:
+                _BG_CLIPPED_CACHE.move_to_end(key)
+                _CACHE_STATS["bg_hits"] += 1
+                return cached_img
+            _BG_CLIPPED_CACHE.pop(key, None)
+        _CACHE_STATS["bg_misses"] += 1
+
+    bg_rgba = background_image if background_image.mode == "RGBA" else background_image.convert("RGBA")
+    bg_resized = bg_rgba.resize((preview_size, preview_size), Image.Resampling.LANCZOS)
+    bg_resized.putalpha(ImageChops.multiply(bg_resized.getchannel("A"), arch_mask))
+
+    try:
+        ref = weakref.ref(background_image)
+    except TypeError:
+        return bg_resized
+    with _CACHE_LOCK:
+        _lru_put(_BG_CLIPPED_CACHE, key, (ref, bg_resized), _MAX_BG_CACHE)
+    return bg_resized
 
 
 def _arch_outline_points(width: float, height: float) -> list[tuple[float, float]]:
@@ -66,32 +209,60 @@ def _arch_outline_points(width: float, height: float) -> list[tuple[float, float
     return pts
 
 
+def _get_cached_arched_portrait_mask(
+    size: tuple[int, int],
+    *,
+    supersample: int = 4,
+) -> Image.Image:
+    width, height = int(size[0]), int(size[1])
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Invalid portrait image size: {size}")
+    key = (width, height, int(supersample))
+    with _CACHE_LOCK:
+        cached = _ARCH_MASK_CACHE.get(key)
+        if cached is not None:
+            _ARCH_MASK_CACHE.move_to_end(key)
+            _CACHE_STATS["mask_hits"] += 1
+            return cached
+        _CACHE_STATS["mask_misses"] += 1
+
+    w = width * supersample
+    h = height * supersample
+    pts = _arch_outline_points(float(w), float(h))
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).polygon(pts, fill=255)
+    result = mask.resize((width, height), Image.Resampling.LANCZOS)
+    with _CACHE_LOCK:
+        _lru_put(_ARCH_MASK_CACHE, key, result, _MAX_MASK_CACHE)
+    return result
+
+
 def build_arched_portrait_mask(
     size: tuple[int, int],
     *,
     supersample: int = 4,
 ) -> Image.Image:
     """Return an antialiased L-mode mask matching The Bazaar's arched portrait inner frame."""
-    width, height = size
-    if width <= 0 or height <= 0:
-        raise ValueError(f"Invalid portrait image size: {size}")
-    w = width * supersample
-    h = height * supersample
-    pts = _arch_outline_points(float(w), float(h))
-    mask = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(mask).polygon(pts, fill=255)
-    return mask.resize(size, Image.Resampling.LANCZOS)
+    return _get_cached_arched_portrait_mask(size, supersample=supersample).copy()
 
 
-def build_open_top_portrait_mask(
+def _get_cached_open_top_portrait_mask(
     size: tuple[int, int],
     *,
     supersample: int = 4,
 ) -> Image.Image:
-    """Return an antialiased L-mode mask clipped on left/bottom/right with the top arch left open (3D pop-out)."""
-    width, height = size
+    width, height = int(size[0]), int(size[1])
     if width <= 0 or height <= 0:
         raise ValueError(f"Invalid portrait image size: {size}")
+    key = (width, height, int(supersample))
+    with _CACHE_LOCK:
+        cached = _OPEN_TOP_MASK_CACHE.get(key)
+        if cached is not None:
+            _OPEN_TOP_MASK_CACHE.move_to_end(key)
+            _CACHE_STATS["mask_hits"] += 1
+            return cached
+        _CACHE_STATS["mask_misses"] += 1
+
     w = float(width * supersample)
     h = float(height * supersample)
     sx = w / REF_SIZE
@@ -127,7 +298,19 @@ def build_open_top_portrait_mask(
 
     mask = Image.new("L", (int(w), int(h)), 0)
     ImageDraw.Draw(mask).polygon(pts, fill=255)
-    return mask.resize(size, Image.Resampling.LANCZOS)
+    result = mask.resize((width, height), Image.Resampling.LANCZOS)
+    with _CACHE_LOCK:
+        _lru_put(_OPEN_TOP_MASK_CACHE, key, result, _MAX_MASK_CACHE)
+    return result
+
+
+def build_open_top_portrait_mask(
+    size: tuple[int, int],
+    *,
+    supersample: int = 4,
+) -> Image.Image:
+    """Return an antialiased L-mode mask clipped on left/bottom/right with the top arch left open (3D pop-out)."""
+    return _get_cached_open_top_portrait_mask(size, supersample=supersample).copy()
 
 
 def has_transparent_portrait_backdrop(source: Image.Image) -> bool:
@@ -160,27 +343,60 @@ def transform_image_on_canvas(
     offset_y: float = 0.0,
     scale: float = 1.0,
     anchor: tuple[float, float] = (0.5, 0.5),
+    resampling: Image.Resampling = Image.Resampling.LANCZOS,
 ) -> Image.Image:
     """Non-destructively scale and translate an RGBA image within its original canvas size.
 
     ``offset_x`` (right positive) and ``offset_y`` (down positive) are normalized
     in 1024-px reference units so values remain consistent across image resolutions.
     """
-    image = source.convert("RGBA")
+    image = source if source.mode == "RGBA" else source.convert("RGBA")
     scale = max(0.1, min(4.0, float(scale)))
     if abs(scale - 1.0) < 1e-4 and abs(offset_x) < 1e-4 and abs(offset_y) < 1e-4:
-        return image
+        return image.copy() if image is source else image
 
     cw, ch = image.size
     new_w = max(1, round(cw * scale))
     new_h = max(1, round(ch * scale))
-    scaled = image.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    scaled = image.resize((new_w, new_h), resampling)
 
     ax, ay = anchor
     px = round(cw * ax - new_w * ax + float(offset_x) * (cw / REF_SIZE))
     py = round(ch * ay - new_h * ay + float(offset_y) * (ch / REF_SIZE))
 
     canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    canvas.paste(scaled, (px, py), scaled)
+    return canvas
+
+
+def _transform_to_target_canvas(
+    source: Image.Image,
+    target_size: tuple[int, int],
+    *,
+    offset_x: float = 0.0,
+    offset_y: float = 0.0,
+    scale: float = 1.0,
+    anchor: tuple[float, float] = (0.5, 0.5),
+    resampling: Image.Resampling = Image.Resampling.LANCZOS,
+) -> Image.Image:
+    """Scale and translate ``source`` directly onto a ``target_size`` RGBA canvas in one pass."""
+    image = source if source.mode == "RGBA" else source.convert("RGBA")
+    tw, th = target_size
+    scale = max(0.1, min(4.0, float(scale)))
+    if abs(scale - 1.0) < 1e-4 and abs(offset_x) < 1e-4 and abs(offset_y) < 1e-4:
+        if image.size == (tw, th):
+            return image.copy()
+        return image.resize((tw, th), resampling)
+
+    new_w = max(1, round(tw * scale))
+    new_h = max(1, round(th * scale))
+    scaled = image.resize((new_w, new_h), resampling)
+
+    ax, ay = anchor
+    px = round(tw * ax - new_w * ax + float(offset_x) * (tw / REF_SIZE))
+    py = round(th * ay - new_h * ay + float(offset_y) * (th / REF_SIZE))
+
+    canvas = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
     canvas.paste(scaled, (px, py), scaled)
     return canvas
 
@@ -193,9 +409,9 @@ def apply_arched_portrait_mask(
     """Clip an RGBA image to the in-match portrait frame (closed arch or open-top 3D pop-out)."""
     image = source.convert("RGBA")
     mask = (
-        build_open_top_portrait_mask(image.size)
+        _get_cached_open_top_portrait_mask(image.size)
         if pop_out_top
-        else build_arched_portrait_mask(image.size)
+        else _get_cached_arched_portrait_mask(image.size)
     )
     image.putalpha(ImageChops.multiply(image.getchannel("A"), mask))
     return image
@@ -220,51 +436,78 @@ def apply_portrait_transform_and_clip(
     return apply_arched_portrait_mask(transformed, pop_out_top=pop_out_top)
 
 
+def _get_cached_frame_layers(
+    preview_size: int,
+    *,
+    pop_out_top: bool,
+    show_frame: bool,
+) -> tuple[Image.Image, Image.Image, Image.Image | None]:
+    """Return cached base ``(underlay_rgba, clip_mask_L, overlay_frame_rgba_or_None)`` for no-bg mode."""
+    key = (int(preview_size), bool(pop_out_top), bool(show_frame))
+    with _CACHE_LOCK:
+        cached = _FRAME_LAYERS_CACHE.get(key)
+        if cached is not None:
+            _FRAME_LAYERS_CACHE.move_to_end(key)
+            _CACHE_STATS["frame_layers_hits"] += 1
+            return cached
+        _CACHE_STATS["frame_layers_misses"] += 1
+
+    size = key[0]
+    checker = _get_checkerboard(size, size)
+    arch_mask = _get_cached_arched_portrait_mask((size, size), supersample=2)
+
+    if pop_out_top:
+        underlay = checker.copy()
+        if show_frame:
+            underlay.alpha_composite(_get_frame_overlay(size, pop_out_top=True))
+        clip_mask = _get_cached_open_top_portrait_mask((size, size), supersample=2)
+        result: tuple[Image.Image, Image.Image, Image.Image | None] = (underlay, clip_mask, None)
+    else:
+        overlay = _get_frame_overlay(size, pop_out_top=False) if show_frame else None
+        result = (checker, arch_mask, overlay)
+
+    with _CACHE_LOCK:
+        _lru_put(_FRAME_LAYERS_CACHE, key, result, _MAX_FRAME_LAYERS_CACHE)
+    return result
+
+
 def build_portrait_frame_layers(
     preview_size: int = 360,
     *,
     pop_out_top: bool = True,
     background_image: Image.Image | None = None,
+    show_frame: bool = True,
 ) -> tuple[Image.Image, Image.Image, Image.Image | None]:
-    """Build reusable preview layers for live Spine portrait rendering.
+    """Build reusable preview layers for live Spine and static portrait rendering.
 
     Returns ``(underlay_rgba, clip_mask_L, overlay_frame_rgba_or_None)`` where:
     - ``underlay_rgba`` is an opaque (preview_size, preview_size) dark checkerboard
-      with optional arch-clipped ``background_image`` and (when ``pop_out_top`` is True)
-      the gold arch frame drawn behind the character.
+      with optional arch-clipped ``background_image`` and (when ``pop_out_top`` and
+      ``show_frame`` are True) the gold arch frame drawn behind the character.
     - ``clip_mask_L`` is the open-top or closed-arch clip mask matching in-game geometry.
-    - ``overlay_frame`` is ``None`` for open-top mode, or the gold arch frame on
-      transparent RGBA to composite on top in closed-arch mode.
+    - ``overlay_frame`` is ``None`` for open-top mode (or ``show_frame=False``), or the
+      gold arch frame on transparent RGBA to composite on top in closed-arch mode.
     """
-    underlay = Image.new("RGBA", (preview_size, preview_size), (19, 24, 34, 255))
-    draw = ImageDraw.Draw(underlay, "RGBA")
-    tile = 16
-    for y in range(0, preview_size, tile):
-        for x in range(0, preview_size, tile):
-            if ((x // tile) + (y // tile)) % 2:
-                draw.rectangle([x, y, x + tile, y + tile], fill=(24, 30, 42, 255))
-
-    arch_mask = build_arched_portrait_mask((preview_size, preview_size), supersample=2)
-    if background_image is not None:
-        bg_resized = background_image.convert("RGBA").resize(
-            (preview_size, preview_size), Image.Resampling.LANCZOS
+    size = int(preview_size)
+    if background_image is None:
+        return _get_cached_frame_layers(
+            size,
+            pop_out_top=pop_out_top,
+            show_frame=show_frame,
         )
-        bg_resized.putalpha(ImageChops.multiply(bg_resized.getchannel("A"), arch_mask))
-        underlay.alpha_composite(bg_resized)
 
-    pts = _arch_outline_points(float(preview_size), float(preview_size))
-    pts.append(pts[0])
+    underlay = _get_checkerboard(size, size).copy()
+    arch_mask = _get_cached_arched_portrait_mask((size, size), supersample=2)
+    bg_clipped = _get_clipped_background(background_image, size, arch_mask)
+    underlay.alpha_composite(bg_clipped)
 
     if pop_out_top:
-        fdraw = ImageDraw.Draw(underlay, "RGBA")
-        fdraw.line(pts, fill=(180, 108, 12, 235), width=7)
-        fdraw.line(pts, fill=(245, 168, 28, 245), width=3)
-        clip_mask = build_open_top_portrait_mask((preview_size, preview_size), supersample=2)
+        if show_frame:
+            underlay.alpha_composite(_get_frame_overlay(size, pop_out_top=True))
+        clip_mask = _get_cached_open_top_portrait_mask((size, size), supersample=2)
         return underlay, clip_mask, None
 
-    overlay = Image.new("RGBA", (preview_size, preview_size), (0, 0, 0, 0))
-    odraw = ImageDraw.Draw(overlay, "RGBA")
-    odraw.line(pts, fill=(245, 158, 11, 230), width=3)
+    overlay = _get_frame_overlay(size, pop_out_top=False) if show_frame else None
     return underlay, arch_mask, overlay
 
 
@@ -277,65 +520,52 @@ def render_portrait_preview_with_frame(
     preview_size: int = 360,
     pop_out_top: bool = False,
     background_image: Image.Image | None = None,
+    fast_preview: bool = False,
 ) -> Image.Image:
     """Render an interactive dark-theme preview showing the clipped portrait + arch guide.
 
     When ``pop_out_top`` is True, draws the optional ``background_image`` inside the
     closed arch, then the gold arch frame, and finally the open-top character ON TOP
     of the arch to faithfully preview the in-game 3D pop-out layering.
+    When ``fast_preview`` is True, uses ``BILINEAR`` resampling for responsive drag/slider updates.
     """
-    canvas = Image.new("RGBA", (preview_size, preview_size), (19, 24, 34, 255))
-    # Subtle dark checkerboard inside the preview area
-    draw = ImageDraw.Draw(canvas, "RGBA")
-    tile = 16
-    for y in range(0, preview_size, tile):
-        for x in range(0, preview_size, tile):
-            if ((x // tile) + (y // tile)) % 2:
-                draw.rectangle([x, y, x + tile, y + tile], fill=(24, 30, 42, 255))
+    size = int(preview_size)
+    resampling = Image.Resampling.BILINEAR if fast_preview else Image.Resampling.LANCZOS
 
-    arch_mask = build_arched_portrait_mask((preview_size, preview_size), supersample=2)
-
-    # Layer 1: Optional portrait_background clipped to the closed inner arch
+    # Base checkerboard + optional arch-clipped background (both cached)
+    arch_mask = _get_cached_arched_portrait_mask((size, size), supersample=2)
+    canvas = _get_checkerboard(size, size).copy()
     if background_image is not None:
-        bg_resized = background_image.convert("RGBA").resize(
-            (preview_size, preview_size), Image.Resampling.LANCZOS
-        )
-        bg_resized.putalpha(ImageChops.multiply(bg_resized.getchannel("A"), arch_mask))
-        canvas.alpha_composite(bg_resized)
+        canvas.alpha_composite(_get_clipped_background(background_image, size, arch_mask))
 
-    # Transform foreground portrait
-    transformed = transform_image_on_canvas(
+    # Transform foreground portrait directly onto preview_size canvas (single resampling pass)
+    transformed = _transform_to_target_canvas(
         source,
+        (size, size),
         offset_x=offset_x,
         offset_y=offset_y,
         scale=scale,
         anchor=(0.5, 0.5),
-    ).resize((preview_size, preview_size), Image.Resampling.LANCZOS)
+        resampling=resampling,
+    )
+    src_alpha = transformed.getchannel("A")
     ghost = transformed.copy()
-    ghost.putalpha(ghost.getchannel("A").point(lambda a: int(a * 0.22)))
+    ghost.putalpha(src_alpha.point(_GHOST_ALPHA_LUT))
     canvas.alpha_composite(ghost)
 
-    pts = _arch_outline_points(float(preview_size), float(preview_size))
-    pts.append(pts[0])
-
     if pop_out_top:
-        # Layer 2 (behind character): Gold-orange arch frame
-        draw = ImageDraw.Draw(canvas, "RGBA")
-        draw.line(pts, fill=(180, 108, 12, 235), width=7)
-        draw.line(pts, fill=(245, 168, 28, 245), width=3)
+        # Layer 2 (behind character): cached gold-orange arch frame
+        canvas.alpha_composite(_get_frame_overlay(size, pop_out_top=True))
 
-        # Layer 3 (in front of arch): Open-top 3D pop-out character
-        fg_mask = build_open_top_portrait_mask((preview_size, preview_size), supersample=2)
-        clipped = transformed.copy()
-        clipped.putalpha(ImageChops.multiply(clipped.getchannel("A"), fg_mask))
-        canvas.alpha_composite(clipped)
+        # Layer 3 (in front of arch): open-top 3D pop-out character using cached mask
+        fg_mask = _get_cached_open_top_portrait_mask((size, size), supersample=2)
+        transformed.putalpha(ImageChops.multiply(src_alpha, fg_mask))
+        canvas.alpha_composite(transformed)
     else:
-        # Standard closed-arch clip with frame drawn on top
-        clipped = transformed.copy()
-        clipped.putalpha(ImageChops.multiply(clipped.getchannel("A"), arch_mask))
-        canvas.alpha_composite(clipped)
-        draw = ImageDraw.Draw(canvas, "RGBA")
-        draw.line(pts, fill=(245, 158, 11, 230), width=3)
+        # Standard closed-arch clip with cached frame overlay drawn on top
+        transformed.putalpha(ImageChops.multiply(src_alpha, arch_mask))
+        canvas.alpha_composite(transformed)
+        canvas.alpha_composite(_get_frame_overlay(size, pop_out_top=False))
     return canvas
 
 
@@ -346,16 +576,12 @@ def render_standing_preview(
     offset_y: float = 0.0,
     scale: float = 1.0,
     preview_size: tuple[int, int] = (320, 400),
+    fast_preview: bool = False,
 ) -> Image.Image:
     """Render a dark-theme preview of standing_overlay anchored to bottom center."""
     pw, ph = preview_size
-    canvas = Image.new("RGBA", (pw, ph), (19, 24, 34, 255))
-    draw = ImageDraw.Draw(canvas, "RGBA")
-    tile = 16
-    for y in range(0, ph, tile):
-        for x in range(0, pw, tile):
-            if ((x // tile) + (y // tile)) % 2:
-                draw.rectangle([x, y, x + tile, y + tile], fill=(24, 30, 42, 255))
+    resampling = Image.Resampling.BILINEAR if fast_preview else Image.Resampling.LANCZOS
+    canvas = _get_checkerboard(pw, ph).copy()
 
     transformed = transform_image_on_canvas(
         source,
@@ -363,12 +589,14 @@ def render_standing_preview(
         offset_y=offset_y,
         scale=scale,
         anchor=(0.5, 1.0),
+        resampling=resampling,
     )
     fitted = transformed.copy()
-    fitted.thumbnail((pw - 16, ph - 16), Image.Resampling.LANCZOS)
+    fitted.thumbnail((pw - 16, ph - 16), resampling)
     ox = (pw - fitted.width) // 2
     oy = (ph - fitted.height) // 2
     canvas.alpha_composite(fitted, (ox, oy))
+    draw = ImageDraw.Draw(canvas, "RGBA")
     draw.rectangle(
         [ox, oy, ox + fitted.width - 1, oy + fitted.height - 1],
         outline=(59, 130, 246, 160),

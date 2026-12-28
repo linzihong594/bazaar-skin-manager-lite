@@ -13,6 +13,7 @@ import time
 import tkinter as tk
 import traceback
 import webbrowser
+from collections import OrderedDict
 from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -92,6 +93,7 @@ from ui.card_render import (
     SKIN_TILE_W,
     TILE_CANVAS_PAD,
     compose_framed_skin_tile,
+    compose_selection_overlay_pil,
     render_drag_ghost_pil,
     render_import_tile_pil,
     render_skin_tile_core_pil,
@@ -157,6 +159,52 @@ _DRAG_THRESHOLD_PX = 6
 _GRID_CARD_GAP = 6  # Tiles already include TILE_CANVAS_PAD=4 breathing margin on each side
 _GHOST_TRANSPARENT_KEY = "#010203"
 _HOVER_FRAME_STEPS = (0.0, 0.25, 0.55, 0.82, 1.0)
+
+# Bounded LRU cache capacities to prevent unbounded PIL / PhotoImage memory growth
+_CORE_PIL_CACHE_MAX = 256
+_TILE_FRAME_CACHE_MAX = 384
+_TILE_REST_PIL_CACHE_MAX = 384
+_SLOT_THUMB_CACHE_MAX = 128
+
+
+class _BoundedLRUCache(OrderedDict):
+    """Thread-safe bounded OrderedDict LRU cache."""
+
+    def __init__(self, maxsize: int) -> None:
+        super().__init__()
+        self.maxsize = max(1, int(maxsize))
+        self._lock = threading.RLock()
+
+    def get(self, key, default=None):
+        with self._lock:
+            if key not in self:
+                return default
+            self.move_to_end(key)
+            return super().__getitem__(key)
+
+    def __getitem__(self, key):
+        with self._lock:
+            self.move_to_end(key)
+            return super().__getitem__(key)
+
+    def __setitem__(self, key, value) -> None:
+        with self._lock:
+            super().__setitem__(key, value)
+            self.move_to_end(key)
+            while len(self) > self.maxsize:
+                self.popitem(last=False)
+
+    def __contains__(self, key) -> bool:
+        with self._lock:
+            return super().__contains__(key)
+
+    def pop(self, key, *args):
+        with self._lock:
+            return super().pop(key, *args)
+
+    def clear(self) -> None:
+        with self._lock:
+            super().clear()
 
 # Hero slot inner surfaces (crisp, clearly visible nested rounded borders)
 _SLOT_EMPTY_BG = "#0F141D"
@@ -274,10 +322,11 @@ class BazaarSkinLiteApp(
         self._import_tile_frames: list[ImageTk.PhotoImage] = []
         self._import_frames_scale: float = -1.0
 
-        # Image caches (keep strong references to prevent Tk GC)
-        self._core_pil_cache: dict[tuple, Image.Image] = {}
-        self._tile_frame_cache: dict[tuple, list[ImageTk.PhotoImage]] = {}
-        self._slot_thumb_cache: dict[tuple, ctk.CTkImage] = {}
+        # Image caches (bounded LRU OrderedDicts keeping strong refs to prevent Tk GC & leaks)
+        self._core_pil_cache: _BoundedLRUCache = _BoundedLRUCache(_CORE_PIL_CACHE_MAX)
+        self._tile_rest_pil_cache: _BoundedLRUCache = _BoundedLRUCache(_TILE_REST_PIL_CACHE_MAX)
+        self._tile_frame_cache: _BoundedLRUCache = _BoundedLRUCache(_TILE_FRAME_CACHE_MAX)
+        self._slot_thumb_cache: _BoundedLRUCache = _BoundedLRUCache(_SLOT_THUMB_CACHE_MAX)
         self._active_slot_refs: dict[str, ctk.CTkImage] = {}
 
         # Internal drag-and-drop, multi-select & context menu state
@@ -1233,26 +1282,20 @@ class BazaarSkinLiteApp(
         self._import_frames_scale = rounded_scale
         return frames
 
-    def _get_cached_tile_frames(
-        self, pack: PackInfo, phys_scale: float
-    ) -> list[ImageTk.PhotoImage]:
+    def _tile_core_key(self, pack: PackInfo) -> tuple:
         title = skin_card_title(pack.name)
         badge = _tile_status_badge(pack)
-        rounded_scale = round(phys_scale, 3)
-        core_key = (
+        return (
             str(pack.thumbnail_path) if pack.thumbnail_path else f"__none__:{pack.pack_id}",
             self._file_mtime(pack.thumbnail_path),
             title,
             badge,
         )
-        is_selected = self._select_mode and (pack.pack_id in self._selected_pack_ids)
-        frame_key = (*core_key, rounded_scale, self._select_mode, is_selected)
-        cached = self._tile_frame_cache.get(frame_key)
-        if cached is not None:
-            return cached
 
+    def _get_or_render_core_pil(self, pack: PackInfo, core_key: tuple) -> Image.Image:
         core_pil = self._core_pil_cache.get(core_key)
         if core_pil is None:
+            _thumb_str, _mtime, title, badge = core_key
             core_pil = render_skin_tile_core_pil(
                 pack.thumbnail_path,
                 title,
@@ -1263,22 +1306,105 @@ class BazaarSkinLiteApp(
                 scale_factor=2,
             )
             self._core_pil_cache[core_key] = core_pil
+        return core_pil
 
-        frames = [
-            ImageTk.PhotoImage(
-                compose_framed_skin_tile(
-                    core_pil,
-                    hover_progress=t,
-                    matte_hex=BG_CARD,
-                    phys_scale=phys_scale,
-                    selection_mode=self._select_mode,
-                    selected=is_selected,
-                ),
-                master=self,
+    def _get_or_render_rest_pil(
+        self, pack: PackInfo, core_key: tuple, phys_scale: float, rounded_scale: float
+    ) -> Image.Image:
+        rest_key = (*core_key, rounded_scale)
+        rest_pil = self._tile_rest_pil_cache.get(rest_key)
+        if rest_pil is None:
+            core_pil = self._get_or_render_core_pil(pack, core_key)
+            rest_pil = compose_framed_skin_tile(
+                core_pil,
+                hover_progress=0.0,
+                matte_hex=BG_CARD,
+                phys_scale=phys_scale,
+                selection_mode=False,
+                selected=False,
             )
-            for t in _HOVER_FRAME_STEPS
-        ]
+            self._tile_rest_pil_cache[rest_key] = rest_pil
+        return rest_pil
+
+    def _get_cached_tile_frames(
+        self,
+        pack: PackInfo,
+        phys_scale: float,
+        *,
+        include_hover: bool = False,
+    ) -> list[ImageTk.PhotoImage]:
+        """Return tile PhotoImage frame list.
+
+        - Initial grid build (``include_hover=False``) renders ONLY the rest frame (t=0).
+        - Hover transition frames (t>0) are lazily generated and cached on first hover.
+        - Multi-select mode overlays checkbox/border directly onto the cached rest PIL
+          without invalidating or rebuilding the base 5-frame hover cache.
+        """
+        core_key = self._tile_core_key(pack)
+        rounded_scale = round(phys_scale, 3)
+
+        if self._select_mode:
+            is_selected = pack.pack_id in self._selected_pack_ids
+            sel_key = (*core_key, rounded_scale, True, is_selected)
+            cached_sel = self._tile_frame_cache.get(sel_key)
+            if cached_sel is not None:
+                return cached_sel
+            rest_pil = self._get_or_render_rest_pil(pack, core_key, phys_scale, rounded_scale)
+            sel_pil = compose_selection_overlay_pil(
+                rest_pil,
+                selected=is_selected,
+                phys_scale=phys_scale,
+            )
+            sel_frames = [ImageTk.PhotoImage(sel_pil, master=self)]
+            self._tile_frame_cache[sel_key] = sel_frames
+            return sel_frames
+
+        frame_key = (*core_key, rounded_scale, False, False)
+        cached = self._tile_frame_cache.get(frame_key)
+        if cached is not None:
+            if not include_hover or len(cached) >= len(_HOVER_FRAME_STEPS):
+                return cached
+
+        if not include_hover:
+            rest_pil = self._get_or_render_rest_pil(pack, core_key, phys_scale, rounded_scale)
+            frames = [ImageTk.PhotoImage(rest_pil, master=self)]
+            self._tile_frame_cache[frame_key] = frames
+            return frames
+
+        # Lazily materialize remaining hover steps (t > 0), reusing frame 0 if present
+        core_pil = self._get_or_render_core_pil(pack, core_key)
+        if cached:
+            first_photo = cached[0]
+        else:
+            rest_pil = self._get_or_render_rest_pil(pack, core_key, phys_scale, rounded_scale)
+            first_photo = ImageTk.PhotoImage(rest_pil, master=self)
+
+        frames = [first_photo]
+        for t in _HOVER_FRAME_STEPS[1:]:
+            frames.append(
+                ImageTk.PhotoImage(
+                    compose_framed_skin_tile(
+                        core_pil,
+                        hover_progress=t,
+                        matte_hex=BG_CARD,
+                        phys_scale=phys_scale,
+                        selection_mode=False,
+                        selected=False,
+                    ),
+                    master=self,
+                )
+            )
         self._tile_frame_cache[frame_key] = frames
+        return frames
+
+    def _ensure_hover_tile_frames(
+        self, pack: PackInfo, *, phys_scale: float | None = None
+    ) -> list[ImageTk.PhotoImage]:
+        """Materialize full hover animation frames on-demand when a tile is first hovered/pulsed."""
+        if phys_scale is None:
+            phys_scale = self._widget_scaling(self.skin_scroll)
+        frames = self._get_cached_tile_frames(pack, phys_scale, include_hover=True)
+        self._skin_tile_frames_by_id[pack.pack_id] = frames
         return frames
 
     def _get_cached_slot_thumb(self, pack: PackInfo) -> ctk.CTkImage:
@@ -1350,9 +1476,14 @@ class BazaarSkinLiteApp(
             lbl._current_photo = frames[0]  # type: ignore[attr-defined]
 
             def _on_enter(_e, pid=pack.pack_id, w=lbl) -> None:
-                if not self.busy and self._drag is None:
-                    f = self._skin_tile_frames_by_id.get(pid)
-                    if f:
+                if not self.busy and self._drag is None and not self._select_mode:
+                    p = self._pack_by_id(pid)
+                    f = (
+                        self._ensure_hover_tile_frames(p)
+                        if p is not None
+                        else self._skin_tile_frames_by_id.get(pid)
+                    )
+                    if f and len(f) > 1:
                         self._hover_anim.set_target(w, f, len(f) - 1)
 
             def _on_leave(_e, pid=pack.pack_id, w=lbl) -> None:
@@ -1419,12 +1550,53 @@ class BazaarSkinLiteApp(
         self._relayout_skin_grid(phys_scale=phys_scale)
 
         # Arrival glow pulse on newly returned/displaced skin cards
-        if highlight_pack_ids:
+        if highlight_pack_ids and not self._select_mode:
             for pid in highlight_pack_ids:
                 lbl = self._skin_tile_widgets.get(pid)
-                frames = self._skin_tile_frames_by_id.get(pid)
-                if lbl is not None and frames:
-                    self._hover_anim.pulse(lbl, frames)
+                p = self._pack_by_id(pid)
+                if lbl is not None and p is not None:
+                    frames = self._ensure_hover_tile_frames(p, phys_scale=phys_scale)
+                    if frames:
+                        self._hover_anim.pulse(lbl, frames)
+
+    def _refresh_skin_tiles_in_place(
+        self,
+        pack_ids: set[str],
+        *,
+        highlight_pack_ids: set[str] | None = None,
+    ) -> None:
+        """Update only affected skin tiles and header counters without full grid relayout."""
+        phys_scale = self._widget_scaling(self.skin_scroll)
+        total = len(self.packs)
+        slot_count = len(self.service.enabled_slot_assignments())
+        self.skin_title_label.configure(text=f"皮肤库 ({total})")
+        self.skin_count_label.configure(
+            text=f"左侧已绑 {slot_count} 槽 · 可复用到多角色/多皮肤"
+        )
+        self._sync_select_mode_controls(unassigned_count=total)
+
+        for pid in pack_ids:
+            pack = self._pack_by_id(pid)
+            if pack is None:
+                continue
+            lbl = self._skin_tile_widgets.get(pid)
+            if lbl is None or not lbl.winfo_exists():
+                self._sync_skin_grid(highlight_pack_ids=highlight_pack_ids)
+                return
+            frames = self._get_cached_tile_frames(pack, phys_scale)
+            self._skin_tile_frames_by_id[pid] = frames
+            self._hover_anim.forget(lbl)
+            lbl.configure(image=frames[0])
+            lbl._current_photo = frames[0]  # type: ignore[attr-defined]
+
+        if highlight_pack_ids and not self._select_mode:
+            for pid in highlight_pack_ids:
+                lbl = self._skin_tile_widgets.get(pid)
+                pack = self._pack_by_id(pid)
+                if lbl is not None and pack is not None:
+                    frames = self._ensure_hover_tile_frames(pack, phys_scale=phys_scale)
+                    if frames:
+                        self._hover_anim.pulse(lbl, frames)
 
     def _relayout_skin_grid(self, *, phys_scale: float | None = None) -> None:
         """Place pooled tiles into (row, col) cells cleanly on resize or bind change."""
@@ -1564,13 +1736,19 @@ class BazaarSkinLiteApp(
         ):
             return
         deleted = self.service.delete_packs(target_ids)
+        target_set = set(target_ids)
+        self.packs = [p for p in self.packs if p.pack_id not in target_set]
         self._select_mode = False
         self._selected_pack_ids.clear()
+        self._render_all_hero_slots()
+        self._sync_skin_grid()
+        self._update_buttons()
+        self._recompute_store_update_count()
         self.status_label.configure(
             text=f"已批量删除 {deleted} 套皮肤包",
             text_color=TEXT_SECONDARY,
         )
-        self.refresh_all()
+        self.refresh_async()
 
     # ---- Smooth Internal Drag-and-Drop Engine ----------------------------
 
@@ -1602,8 +1780,8 @@ class BazaarSkinLiteApp(
             if source_adapter_id and source_adapter_id != adapter_id:
                 self.service.unassign_slot(source_adapter_id)
                 self._reload_pack_assignments_in_place()
-                self._render_all_hero_slots()
-                self._sync_skin_grid()
+                self._refresh_hero_slots_for_adapters({source_adapter_id, adapter_id})
+                self._refresh_skin_tiles_in_place({pack_id})
                 self._update_buttons()
             return
 
@@ -1646,12 +1824,15 @@ class BazaarSkinLiteApp(
             return
 
         self._reload_pack_assignments_in_place()
-        self._render_all_hero_slots()
+        affected_adapters = {adapter_id}
+        if source_adapter_id:
+            affected_adapters.add(source_adapter_id)
+        self._refresh_hero_slots_for_adapters(affected_adapters)
         self._pulse_hero_slot(adapter_id)
         highlight_ids = {pack_id}
         if old_occupant is not None:
             highlight_ids.add(old_occupant.pack_id)
-        self._sync_skin_grid(highlight_pack_ids=highlight_ids)
+        self._refresh_skin_tiles_in_place(highlight_ids, highlight_pack_ids=highlight_ids)
         self._update_buttons()
 
         slot_disp = self.service.slot_display_name(adapter_id)
@@ -1682,8 +1863,8 @@ class BazaarSkinLiteApp(
             return
         self.service.unassign_slot(adapter_id)
         self._reload_pack_assignments_in_place()
-        self._render_all_hero_slots()
-        self._sync_skin_grid(highlight_pack_ids={pack.pack_id})
+        self._refresh_hero_slots_for_adapters({adapter_id})
+        self._refresh_skin_tiles_in_place({pack.pack_id}, highlight_pack_ids={pack.pack_id})
         self._update_buttons()
 
         skin_short = skin_card_title(pack.name)
@@ -1706,6 +1887,7 @@ class BazaarSkinLiteApp(
         pack = self._pack_by_id(pack_id)
         if pack is None or not pack.assigned_adapter_ids:
             return
+        prev_adapters = set(pack.assigned_adapter_ids)
         try:
             self.service.assign_pack(pack_id, None)
         except Exception as err:
@@ -1713,8 +1895,8 @@ class BazaarSkinLiteApp(
             return
 
         self._reload_pack_assignments_in_place()
-        self._render_all_hero_slots()
-        self._sync_skin_grid(highlight_pack_ids={pack_id})
+        self._refresh_hero_slots_for_adapters(prev_adapters)
+        self._refresh_skin_tiles_in_place({pack_id}, highlight_pack_ids={pack_id})
         self._update_buttons()
 
         skin_short = skin_card_title(pack.name)
@@ -1969,7 +2151,8 @@ class BazaarSkinLiteApp(
         self.progress.stop()
         self.progress.grid_forget()
         self._set_file_drop_hover(False)
-        self.refresh_all()
+        self._update_buttons()
+        self.refresh_async()
 
     def _finish_ok(self, result, on_success) -> None:
         self._stop_busy()
@@ -2243,6 +2426,17 @@ class BazaarSkinLiteApp(
         def _done(res: tuple[list[PackInfo], list[str]]) -> None:
             imported, errors = res
             if imported:
+                by_id = {p.pack_id: p for p in self.packs}
+                for info in imported:
+                    by_id[info.pack_id] = info
+                self.packs = sorted(
+                    by_id.values(),
+                    key=lambda p: (p.name.casefold(), p.pack_id.casefold()),
+                )
+                imported_ids = {info.pack_id for info in imported}
+                self._render_all_hero_slots()
+                self._sync_skin_grid(highlight_pack_ids=imported_ids)
+                self._update_buttons()
                 names = "、".join(skin_card_title(info.name) for info in imported)
                 any_deployed_dirty = any(p.deployed for p in imported)
                 setting_note = "原有设置已保留" if preserve_settings else "已采用新包默认设置"
@@ -2261,11 +2455,6 @@ class BazaarSkinLiteApp(
                         text=f"已导入：{names}，可拖动至左侧角色格进行绑定",
                         text_color=TAG_DEPLOYED_TEXT,
                     )
-                for info in imported:
-                    lbl = self._skin_tile_widgets.get(info.pack_id)
-                    frames = self._skin_tile_frames_by_id.get(info.pack_id)
-                    if lbl is not None and frames:
-                        self._hover_anim.pulse(lbl, frames)
             if errors:
                 messagebox.showerror("导入失败", "\n\n".join(errors), parent=self)
 
@@ -2283,7 +2472,6 @@ class BazaarSkinLiteApp(
             return
         try:
             placement = self.service.get_skin_placement(pack.pack_id)
-            voice_data = self.service.get_skin_voices(pack.pack_id)
         except Exception as err:
             get_logger().error("打开设置窗口失败 (%s): %s", pack.pack_id, err, exc_info=True)
             messagebox.showerror("无法打开设置窗口", translate_runtime_warning(str(err)), parent=self)
@@ -2291,31 +2479,53 @@ class BazaarSkinLiteApp(
         has_visual = bool(
             placement["has_spine"] or placement["has_portrait"] or placement["has_standing"]
         )
-        has_voices = bool(voice_data.get("voices"))
+        has_voices = bool(pack.voice_file_count > 0 or pack.audio_route_count > 0)
         if not (has_visual or has_voices):
             messagebox.showinfo("提示", "该皮肤包暂无可调整的立绘、头像或语音资源。", parent=self)
             return
 
         def _on_saved() -> None:
-            skin_short = skin_card_title(pack.name)
-            if pack.deployed:
+            fresh_pack = self.service.get_pack_info(pack.pack_id)
+            if fresh_pack is not None:
+                self.packs = [
+                    fresh_pack if p.pack_id == fresh_pack.pack_id else p
+                    for p in self.packs
+                ]
+                affected_aids = set(pack.assigned_adapter_ids) | set(
+                    fresh_pack.assigned_adapter_ids
+                )
+                if affected_aids:
+                    self._refresh_hero_slots_for_adapters(affected_aids)
+                self._refresh_skin_tiles_in_place({fresh_pack.pack_id})
+                self._update_buttons()
+            else:
+                self.refresh_async()
+
+            cur_pack = fresh_pack or pack
+            skin_short = skin_card_title(cur_pack.name)
+            if cur_pack.deployed and cur_pack.settings_dirty:
                 self.status_label.configure(
                     text=f"已保存「{skin_short}」的皮肤设置（请重新点击「一键安装」生效）",
                     text_color=TAG_WARN_TEXT,
+                )
+            elif cur_pack.deployed:
+                self.status_label.configure(
+                    text=f"已保存「{skin_short}」的皮肤设置（运行配置已热同步）",
+                    text_color=TAG_DEPLOYED_TEXT,
                 )
             else:
                 self.status_label.configure(
                     text=f"已保存「{skin_short}」的皮肤设置，点击「一键安装」生效",
                     text_color=TAG_DEPLOYED_TEXT,
                 )
-            self.refresh_all()
 
+        # Pass None for voice_data so SkinSettingsDialog opens instantly and loads voices async
         SkinSettingsDialog(
             self,
             self.service,
             pack,
             placement,
-            voice_data,
+            None,
             on_saved=_on_saved,
         )
 
@@ -2362,11 +2572,17 @@ class BazaarSkinLiteApp(
         ):
             return
         self.service.delete_pack(pack.pack_id)
+        self.packs = [p for p in self.packs if p.pack_id != pack.pack_id]
+        self._selected_pack_ids.discard(pack.pack_id)
+        self._render_all_hero_slots()
+        self._sync_skin_grid()
+        self._update_buttons()
+        self._recompute_store_update_count()
         self.status_label.configure(
             text=f"已删除：{skin_card_title(pack.name)}",
             text_color=TEXT_SECONDARY,
         )
-        self.refresh_all()
+        self.refresh_async()
 
     def _deploy_clicked(self) -> None:
         if self.busy:
@@ -2610,8 +2826,11 @@ class BazaarSkinLiteApp(
             return
 
         def _done(_removed: list[str]) -> None:
+            self._reload_pack_assignments_in_place()
+            self._render_all_hero_slots()
             if prev_assigned_ids:
                 self._sync_skin_grid(highlight_pack_ids=prev_assigned_ids)
+            self._update_buttons()
             if deployed:
                 warns = list(getattr(self.service, "last_undeploy_warnings", None) or [])
                 if warns:

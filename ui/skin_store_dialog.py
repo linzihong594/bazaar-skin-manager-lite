@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+from functools import lru_cache
 import queue
 import threading
 import tkinter as tk
@@ -60,14 +62,35 @@ from ui.theme import (
 _THUMB_SIZE = 94
 
 
-def _round_corners(img: Image.Image, radius: int = 12) -> Image.Image:
-    rgba = img.convert("RGBA").resize((_THUMB_SIZE, _THUMB_SIZE), Image.Resampling.LANCZOS)
+@lru_cache(maxsize=8)
+def _get_thumb_round_mask(radius: int = 12) -> Image.Image:
     mask = Image.new("L", (_THUMB_SIZE, _THUMB_SIZE), 0)
     ImageDraw.Draw(mask).rounded_rectangle(
         [0, 0, _THUMB_SIZE - 1, _THUMB_SIZE - 1], radius=radius, fill=255
     )
-    rgba.putalpha(mask)
+    return mask
+
+
+def _round_corners(img: Image.Image, radius: int = 12) -> Image.Image:
+    rgba = img.convert("RGBA").resize((_THUMB_SIZE, _THUMB_SIZE), Image.Resampling.LANCZOS)
+    rgba.putalpha(_get_thumb_round_mask(radius))
     return rgba
+
+
+def _prepare_rounded_thumbnail(
+    item: StoreSkinItem,
+    *,
+    use_mirror: bool = True,
+) -> Image.Image | None:
+    """Download, disk-cache, decode, resize, and round-clip a store thumbnail off the UI thread."""
+    cached = download_thumbnail(item, use_mirror=use_mirror)
+    if cached is None or not cached.is_file():
+        return None
+    try:
+        with Image.open(cached) as raw:
+            return _round_corners(raw, radius=12)
+    except Exception:
+        return None
 
 
 def _format_size(num_bytes: int) -> str:
@@ -87,6 +110,10 @@ def _format_speed(bps: float) -> str:
 
 class SkinStoreDialog(ctk.CTkToplevel):
     """Browse & download verified skin packs directly from GitHub with China mirror acceleration."""
+
+    _SEARCH_DEBOUNCE_MS = 150
+    _THUMB_MAX_WORKERS = 4
+    _MAX_THUMBS_PER_TICK = 6
 
     def __init__(
         self,
@@ -121,17 +148,27 @@ class SkinStoreDialog(ctk.CTkToplevel):
         self._catalog: StoreCatalog | None = None
         self._local_hashes: dict[str, str] = self.service.get_local_pack_hashes()
         self._loading_catalog: bool = False
+        self._closed: bool = False
         self._events: queue.Queue[tuple] = queue.Queue()
+        self._thumb_queue: queue.Queue[tuple[int, str, Image.Image, str]] = queue.Queue()
         self._poll_job: str | None = None
+        self._search_job: str | None = None
 
         self._multi_select_mode: bool = False
         self._selected_ids: set[str] = set()
 
-        # Widget registries & strong image refs
+        # Widget registries & strong image refs (card pool reused across searches)
         self._cards_by_id: dict[str, dict] = {}
+        self._visible_card_ids: list[str] = []
+        self._card_search_index: dict[str, str] = {}
+        self._empty_search_lbl: ctk.CTkLabel | None = None
+        self._error_lbl: ctk.CTkLabel | None = None
         self._thumb_ctk_refs: dict[str, ctk.CTkImage] = {}
+        self._thumb_sha_by_id: dict[str, str] = {}
         self._placeholder_img: ctk.CTkImage = self._make_placeholder()
         self._thumb_generation: int = 0
+        self._thumb_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._thumb_futures: list[concurrent.futures.Future] = []
 
         self.mirror_var = ctk.BooleanVar(value=self.service.store_use_mirror)
         self.search_var = ctk.StringVar(value="")
@@ -200,7 +237,7 @@ class SkinStoreDialog(ctk.CTkToplevel):
             corner_radius=8,
         )
         self.search_entry.grid(row=0, column=2, sticky="ew", padx=(0, 12), pady=10)
-        self.search_var.trace_add("write", lambda *_a: self._render_cards())
+        self.search_var.trace_add("write", lambda *_a: self._schedule_search_render())
 
         self.mirror_switch = ctk.CTkSwitch(
             header,
@@ -575,15 +612,35 @@ class SkinStoreDialog(ctk.CTkToplevel):
         self.destroy()
 
     def destroy(self) -> None:
+        self._closed = True
         self._dm.unsubscribe(self._on_dm_event)
         self._smooth_scroll.stop_all()
-        if self._poll_job is not None:
+        self._shutdown_thumb_executor()
+        for job_attr in ("_poll_job", "_search_job"):
+            job = getattr(self, job_attr, None)
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, job_attr, None)
+        super().destroy()
+
+    def _schedule_search_render(self) -> None:
+        if self._closed or self._catalog is None:
+            return
+        if self._search_job is not None:
             try:
-                self.after_cancel(self._poll_job)
+                self.after_cancel(self._search_job)
             except Exception:
                 pass
-            self._poll_job = None
-        super().destroy()
+        self._search_job = self.after(self._SEARCH_DEBOUNCE_MS, self._flush_search_render)
+
+    def _flush_search_render(self) -> None:
+        self._search_job = None
+        if self._closed or not self.winfo_exists():
+            return
+        self._render_cards()
 
     def _schedule_poll(self) -> None:
         if self._poll_job is not None:
@@ -593,9 +650,24 @@ class SkinStoreDialog(ctk.CTkToplevel):
                 pass
         self._poll_job = self.after(80, self._poll_events)
 
+    def _drain_thumb_queue(self, *, max_items: int | None = None) -> int:
+        """Mount up to ``max_items`` pre-decoded PIL thumbnails onto card widgets per UI tick."""
+        limit = self._MAX_THUMBS_PER_TICK if max_items is None else max(0, int(max_items))
+        mounted = 0
+        while mounted < limit:
+            try:
+                gen, pack_id, rounded_img, thumb_sha = self._thumb_queue.get_nowait()
+            except queue.Empty:
+                break
+            if gen != self._thumb_generation:
+                continue
+            self._on_thumb_loaded(gen, pack_id, rounded_img, thumb_sha=thumb_sha)
+            mounted += 1
+        return mounted
+
     def _poll_events(self) -> None:
         self._poll_job = None
-        if not self.winfo_exists():
+        if self._closed or not self.winfo_exists():
             return
         processed = 0
         while processed < 24:
@@ -628,7 +700,8 @@ class SkinStoreDialog(ctk.CTkToplevel):
                 self._on_download_finished(ev[1], ev[2], ev[3], ev[4])
             elif kind == "dl_idle":
                 self._update_summary_status()
-        if self.winfo_exists():
+        if not self._closed and self.winfo_exists():
+            self._drain_thumb_queue(max_items=self._MAX_THUMBS_PER_TICK)
             self._schedule_poll()
 
     # ---- Catalog Fetching & Rendering ------------------------------------
@@ -677,6 +750,28 @@ class SkinStoreDialog(ctk.CTkToplevel):
         self._catalog = catalog
         self._local_hashes = self.service.get_local_pack_hashes()
         self.btn_refresh.configure(state="normal", text="刷新")
+        if self._error_lbl is not None and self._error_lbl.winfo_exists():
+            self._error_lbl.destroy()
+            self._error_lbl = None
+
+        # Sync card pool with new catalog items (prune removed items, update metadata in place)
+        new_ids = {it.pack_id for it in catalog.items}
+        for stale_id in list(self._cards_by_id.keys()):
+            if stale_id not in new_ids:
+                ui = self._cards_by_id.pop(stale_id)
+                try:
+                    ui["card"].destroy()
+                except Exception:
+                    pass
+        self._card_search_index = {
+            it.pack_id: f"{it.name} {it.display_name} {it.operator} {it.skin_subtitle} {it.slug}".casefold()
+            for it in catalog.items
+        }
+        for it in catalog.items:
+            existing = self._cards_by_id.get(it.pack_id)
+            if existing is not None:
+                self._sync_card_item_metadata(existing, it)
+
         self._render_cards()
         self._prune_invalid_selections()
         self._update_multi_select_bar()
@@ -696,37 +791,98 @@ class SkinStoreDialog(ctk.CTkToplevel):
         for child in self.scroll.winfo_children():
             child.destroy()
         self._cards_by_id.clear()
-        ctk.CTkLabel(
+        self._visible_card_ids.clear()
+        self._empty_search_lbl = None
+        self._error_lbl = ctk.CTkLabel(
             self.scroll,
             text=f"无法获取在线皮肤列表\n\n{err}\n\n可尝试切换「国内加速」开关或点击「刷新」重试。",
             font=(FONT_FAMILY, 13),
             text_color=DANGER_TEXT,
             justify="center",
-        ).grid(row=0, column=0, columnspan=3, pady=80)
+        )
+        self._error_lbl.grid(row=0, column=0, columnspan=3, pady=80)
+
+    def _cancel_thumb_tasks(self) -> None:
+        self._thumb_generation += 1
+        for fut in self._thumb_futures:
+            try:
+                fut.cancel()
+            except Exception:
+                pass
+        self._thumb_futures.clear()
+        while True:
+            try:
+                self._thumb_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def _shutdown_thumb_executor(self) -> None:
+        self._cancel_thumb_tasks()
+        executor = self._thumb_executor
+        self._thumb_executor = None
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
 
     def _start_thumb_loader(self, items: tuple[StoreSkinItem, ...]) -> None:
-        self._thumb_generation += 1
+        self._cancel_thumb_tasks()
+        if self._closed or not items:
+            return
         gen = self._thumb_generation
         use_mirror = bool(self.mirror_var.get())
+        if self._thumb_executor is None:
+            self._thumb_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=self._THUMB_MAX_WORKERS,
+                thread_name_prefix="store-thumb",
+            )
 
-        def _worker() -> None:
-            for item in items:
-                if gen != self._thumb_generation:
-                    return
-                cached = download_thumbnail(item, use_mirror=use_mirror)
-                if cached is not None and gen == self._thumb_generation:
-                    self._events.put(("thumb_ok", gen, item.pack_id, cached))
+        def _load_one(item: StoreSkinItem) -> None:
+            if self._closed or gen != self._thumb_generation:
+                return
+            rounded = _prepare_rounded_thumbnail(item, use_mirror=use_mirror)
+            if rounded is not None and not self._closed and gen == self._thumb_generation:
+                self._thumb_queue.put((gen, item.pack_id, rounded, item.thumb_sha256))
 
-        threading.Thread(target=_worker, daemon=True).start()
+        for item in items:
+            if self._closed or gen != self._thumb_generation:
+                break
+            if (
+                item.pack_id in self._thumb_ctk_refs
+                and self._thumb_sha_by_id.get(item.pack_id) == item.thumb_sha256
+            ):
+                continue
+            try:
+                fut = self._thumb_executor.submit(_load_one, item)
+                self._thumb_futures.append(fut)
+            except RuntimeError:
+                break
 
-    def _on_thumb_loaded(self, gen: int, pack_id: str, path: Path) -> None:
-        if gen != self._thumb_generation or not path.is_file():
+    def _on_thumb_loaded(
+        self,
+        gen: int,
+        pack_id: str,
+        image_or_path: Image.Image | Path,
+        *,
+        thumb_sha: str = "",
+    ) -> None:
+        if self._closed or gen != self._thumb_generation:
             return
         try:
-            with Image.open(path) as raw:
-                rounded = _round_corners(raw, radius=12)
-            ctk_img = ctk.CTkImage(light_image=rounded, dark_image=rounded, size=(_THUMB_SIZE, _THUMB_SIZE))
+            if isinstance(image_or_path, Image.Image):
+                rounded = image_or_path
+            else:
+                if not image_or_path.is_file():
+                    return
+                with Image.open(image_or_path) as raw:
+                    rounded = _round_corners(raw, radius=12)
+            ctk_img = ctk.CTkImage(
+                light_image=rounded, dark_image=rounded, size=(_THUMB_SIZE, _THUMB_SIZE)
+            )
             self._thumb_ctk_refs[pack_id] = ctk_img
+            if thumb_sha:
+                self._thumb_sha_by_id[pack_id] = thumb_sha
             ui = self._cards_by_id.get(pack_id)
             if ui is not None and ui["thumb_lbl"].winfo_exists():
                 ui["thumb_lbl"].configure(image=ctk_img)
@@ -777,143 +933,206 @@ class SkinStoreDialog(ctk.CTkToplevel):
                 text_color=TEXT_SECONDARY,
             )
 
-    def _render_cards(self) -> None:
-        for child in self.scroll.winfo_children():
-            child.destroy()
-        self._cards_by_id.clear()
+    @staticmethod
+    def _format_card_meta(item: StoreSkinItem) -> str:
+        meta_txt = _format_size(item.size)
+        if item.voice_count > 0:
+            meta_txt += f" · {item.voice_count} 语音"
+        return meta_txt
 
+    def _sync_card_item_metadata(self, ui: dict, item: StoreSkinItem) -> None:
+        prev: StoreSkinItem = ui["item"]
+        ui["item"] = item
+        if prev.operator != item.operator:
+            ui["title_lbl"].configure(text=item.operator)
+        sub_txt = item.skin_subtitle or item.series
+        if (prev.skin_subtitle or prev.series) != sub_txt:
+            ui["sub_lbl"].configure(text=sub_txt)
+        meta_txt = self._format_card_meta(item)
+        if self._format_card_meta(prev) != meta_txt:
+            ui["meta_lbl"].configure(text=meta_txt)
+        thumb_img = self._thumb_ctk_refs.get(item.pack_id, self._placeholder_img)
+        if ui.get("thumb_img") is not thumb_img:
+            ui["thumb_lbl"].configure(image=thumb_img)
+            ui["thumb_img"] = thumb_img
+
+    def _on_card_action_by_id(self, pack_id: str) -> None:
+        ui = self._cards_by_id.get(pack_id)
+        if ui is not None:
+            self._on_card_action(ui["item"])
+
+    def _on_card_surface_click_by_id(self, pack_id: str) -> None:
+        ui = self._cards_by_id.get(pack_id)
+        if ui is not None:
+            self._on_card_surface_click(ui["item"])
+
+    def _ensure_card_widget(self, item: StoreSkinItem) -> dict:
+        existing = self._cards_by_id.get(item.pack_id)
+        if existing is not None and existing["card"].winfo_exists():
+            if existing["item"] is not item:
+                self._sync_card_item_metadata(existing, item)
+            return existing
+
+        card = ctk.CTkFrame(
+            self.scroll,
+            fg_color=BG_CARD,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            corner_radius=12,
+        )
+        card.grid_columnconfigure(1, weight=1)
+
+        thumb_img = self._thumb_ctk_refs.get(item.pack_id, self._placeholder_img)
+        thumb_lbl = ctk.CTkLabel(card, text="", image=thumb_img)
+        thumb_lbl.grid(row=0, column=0, rowspan=4, padx=(10, 10), pady=10, sticky="nw")
+
+        title_lbl = ctk.CTkLabel(
+            card,
+            text=item.operator,
+            font=(FONT_FAMILY, 13, "bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        )
+        title_lbl.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=(10, 0))
+
+        sub_lbl = ctk.CTkLabel(
+            card,
+            text=item.skin_subtitle or item.series,
+            font=(FONT_FAMILY, 11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        )
+        sub_lbl.grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=(0, 4))
+
+        # Compact tag + size row
+        tag_row = ctk.CTkFrame(card, fg_color="transparent")
+        tag_row.grid(row=2, column=1, sticky="ew", padx=(0, 10), pady=(0, 6))
+        meta_lbl = ctk.CTkLabel(
+            tag_row,
+            text=self._format_card_meta(item),
+            font=(FONT_FAMILY, 10),
+            text_color=TEXT_MUTED,
+            anchor="w",
+        )
+        meta_lbl.pack(side="left")
+        pvp_lbl = None
+        if item.has_pvp_anim:
+            pvp_lbl = ctk.CTkLabel(
+                tag_row,
+                text="PvP演出",
+                font=(FONT_FAMILY, 9, "bold"),
+                fg_color=TAG_SPINE_BG,
+                text_color=TAG_SPINE_TEXT,
+                corner_radius=5,
+                padx=5,
+                pady=1,
+            )
+            pvp_lbl.pack(side="right")
+
+        # Action button + progress bar
+        action_frame = ctk.CTkFrame(card, fg_color="transparent")
+        action_frame.grid(row=3, column=1, sticky="ew", padx=(0, 10), pady=(0, 10))
+        action_frame.grid_columnconfigure(0, weight=1)
+
+        btn = ctk.CTkButton(
+            action_frame,
+            text="",
+            height=28,
+            font=(FONT_FAMILY, 11, "bold"),
+            corner_radius=7,
+            command=lambda pid=item.pack_id: self._on_card_action_by_id(pid),
+        )
+        btn.grid(row=0, column=0, sticky="ew")
+
+        pbar = ctk.CTkProgressBar(
+            action_frame,
+            height=5,
+            progress_color=ACCENT_BLUE,
+            fg_color="#252E3F",
+            corner_radius=3,
+        )
+        pbar.set(0.0)
+
+        plbl = ctk.CTkLabel(
+            action_frame,
+            text="",
+            font=(FONT_FAMILY, 10),
+            text_color=TAG_HERO_TEXT,
+            anchor="w",
+        )
+
+        clickable_widgets = [card, thumb_lbl, title_lbl, sub_lbl, tag_row, meta_lbl]
+        if pvp_lbl is not None:
+            clickable_widgets.append(pvp_lbl)
+        for w in clickable_widgets:
+            w.bind("<Button-1>", lambda _e, pid=item.pack_id: self._on_card_surface_click_by_id(pid))
+
+        ui = {
+            "card": card,
+            "thumb_lbl": thumb_lbl,
+            "thumb_img": thumb_img,
+            "title_lbl": title_lbl,
+            "sub_lbl": sub_lbl,
+            "meta_lbl": meta_lbl,
+            "btn": btn,
+            "pbar": pbar,
+            "plbl": plbl,
+            "item": item,
+            "grid_pos": None,
+        }
+        self._cards_by_id[item.pack_id] = ui
+        self._refresh_card_state(item.pack_id)
+        return ui
+
+    def _render_cards(self) -> None:
         if self._catalog is None:
             return
         query = self.search_var.get().strip().casefold()
-        filtered = [
-            it
-            for it in self._catalog.items
-            if not query
-            or query in it.name.casefold()
-            or query in it.display_name.casefold()
-            or query in it.operator.casefold()
-            or query in it.skin_subtitle.casefold()
-            or query in it.slug.casefold()
-        ]
+        if query:
+            filtered = [
+                it
+                for it in self._catalog.items
+                if query in self._card_search_index.get(
+                    it.pack_id,
+                    f"{it.name} {it.display_name} {it.operator} {it.skin_subtitle} {it.slug}".casefold(),
+                )
+            ]
+        else:
+            filtered = list(self._catalog.items)
+
+        visible_ids = {it.pack_id for it in filtered}
+        self._visible_card_ids = [it.pack_id for it in filtered]
+
+        # Hide non-matching cards in place instead of destroying and recreating Tk Canvases
+        for pack_id, ui in self._cards_by_id.items():
+            if pack_id not in visible_ids and ui.get("grid_pos") is not None:
+                ui["card"].grid_forget()
+                ui["grid_pos"] = None
+
         if not filtered:
-            ctk.CTkLabel(
-                self.scroll,
-                text="没有匹配该关键词的皮肤",
-                font=(FONT_FAMILY, 13),
-                text_color=TEXT_MUTED,
-            ).grid(row=0, column=0, columnspan=3, pady=60)
+            if self._empty_search_lbl is None or not self._empty_search_lbl.winfo_exists():
+                self._empty_search_lbl = ctk.CTkLabel(
+                    self.scroll,
+                    text="没有匹配该关键词的皮肤",
+                    font=(FONT_FAMILY, 13),
+                    text_color=TEXT_MUTED,
+                )
+            self._empty_search_lbl.grid(row=0, column=0, columnspan=3, pady=60)
             return
+
+        if self._empty_search_lbl is not None and self._empty_search_lbl.winfo_exists():
+            self._empty_search_lbl.grid_forget()
 
         for idx, item in enumerate(filtered):
             r = idx // 3
             c = idx % 3
-            card = ctk.CTkFrame(
-                self.scroll,
-                fg_color=BG_CARD,
-                border_width=1,
-                border_color=BORDER_SUBTLE,
-                corner_radius=12,
-            )
-            card.grid(row=r, column=c, sticky="nsew", padx=5, pady=5)
-            card.grid_columnconfigure(1, weight=1)
-
-            thumb_img = self._thumb_ctk_refs.get(item.pack_id, self._placeholder_img)
-            thumb_lbl = ctk.CTkLabel(card, text="", image=thumb_img)
-            thumb_lbl.grid(row=0, column=0, rowspan=4, padx=(10, 10), pady=10, sticky="nw")
-
-            title_lbl = ctk.CTkLabel(
-                card,
-                text=item.operator,
-                font=(FONT_FAMILY, 13, "bold"),
-                text_color=TEXT_PRIMARY,
-                anchor="w",
-            )
-            title_lbl.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=(10, 0))
-
-            sub_lbl = ctk.CTkLabel(
-                card,
-                text=item.skin_subtitle or item.series,
-                font=(FONT_FAMILY, 11),
-                text_color=TEXT_SECONDARY,
-                anchor="w",
-            )
-            sub_lbl.grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=(0, 4))
-
-            # Compact tag + size row
-            tag_row = ctk.CTkFrame(card, fg_color="transparent")
-            tag_row.grid(row=2, column=1, sticky="ew", padx=(0, 10), pady=(0, 6))
-            meta_txt = _format_size(item.size)
-            if item.voice_count > 0:
-                meta_txt += f" · {item.voice_count} 语音"
-            meta_lbl = ctk.CTkLabel(
-                tag_row,
-                text=meta_txt,
-                font=(FONT_FAMILY, 10),
-                text_color=TEXT_MUTED,
-                anchor="w",
-            )
-            meta_lbl.pack(side="left")
-            pvp_lbl = None
-            if item.has_pvp_anim:
-                pvp_lbl = ctk.CTkLabel(
-                    tag_row,
-                    text="PvP演出",
-                    font=(FONT_FAMILY, 9, "bold"),
-                    fg_color=TAG_SPINE_BG,
-                    text_color=TAG_SPINE_TEXT,
-                    corner_radius=5,
-                    padx=5,
-                    pady=1,
-                )
-                pvp_lbl.pack(side="right")
-
-            # Action button + progress bar
-            action_frame = ctk.CTkFrame(card, fg_color="transparent")
-            action_frame.grid(row=3, column=1, sticky="ew", padx=(0, 10), pady=(0, 10))
-            action_frame.grid_columnconfigure(0, weight=1)
-
-            btn = ctk.CTkButton(
-                action_frame,
-                text="",
-                height=28,
-                font=(FONT_FAMILY, 11, "bold"),
-                corner_radius=7,
-                command=lambda it=item: self._on_card_action(it),
-            )
-            btn.grid(row=0, column=0, sticky="ew")
-
-            pbar = ctk.CTkProgressBar(
-                action_frame,
-                height=5,
-                progress_color=ACCENT_BLUE,
-                fg_color="#252E3F",
-                corner_radius=3,
-            )
-            pbar.set(0.0)
-
-            plbl = ctk.CTkLabel(
-                action_frame,
-                text="",
-                font=(FONT_FAMILY, 10),
-                text_color=TAG_HERO_TEXT,
-                anchor="w",
-            )
-
-            clickable_widgets = [card, thumb_lbl, title_lbl, sub_lbl, tag_row, meta_lbl]
-            if pvp_lbl is not None:
-                clickable_widgets.append(pvp_lbl)
-            for w in clickable_widgets:
-                w.bind("<Button-1>", lambda _e, it=item: self._on_card_surface_click(it))
-
-            self._cards_by_id[item.pack_id] = {
-                "card": card,
-                "thumb_lbl": thumb_lbl,
-                "btn": btn,
-                "pbar": pbar,
-                "plbl": plbl,
-                "item": item,
-            }
-            self._refresh_card_state(item.pack_id)
+            was_new = item.pack_id not in self._cards_by_id
+            ui = self._ensure_card_widget(item)
+            if ui.get("grid_pos") != (r, c):
+                ui["card"].grid(row=r, column=c, sticky="nsew", padx=5, pady=5)
+                ui["grid_pos"] = (r, c)
+            if not was_new:
+                self._refresh_card_state(item.pack_id)
 
     def _is_downloadable(self, item: StoreSkinItem) -> bool:
         return self._item_status(item) in ("available", "update")
@@ -1021,7 +1240,10 @@ class SkinStoreDialog(ctk.CTkToplevel):
         if self._catalog is None:
             return
         changed = False
-        for pack_id, ui in self._cards_by_id.items():
+        for pack_id in self._visible_card_ids:
+            ui = self._cards_by_id.get(pack_id)
+            if ui is None:
+                continue
             item: StoreSkinItem = ui["item"]
             if self._is_downloadable(item) and pack_id not in self._selected_ids:
                 self._selected_ids.add(pack_id)

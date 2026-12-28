@@ -4,9 +4,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 import struct
+import sys
+import threading
 import wave
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -144,6 +149,209 @@ VOICE_SLOT_META_BY_ID: dict[str, VoiceSlotMeta] = {
 VOICE_LIBRARY_DIRS = ("audio", "voices", "voice_library", "audio_library", "sound")
 VOICE_CATALOG_FILES = ("voice-library.json", "audio-library.json", "voices.json")
 
+_VOICE_CACHE_MAX_PACKS = 512
+_WAV_DURATION_CACHE_MAX = 4096
+# Share cache state even if loaded under both 'voice_catalog' and 'core.voice_catalog'
+_PEER_VOICE_MOD = sys.modules.get("voice_catalog") or sys.modules.get("core.voice_catalog")
+if _PEER_VOICE_MOD is not None and hasattr(_PEER_VOICE_MOD, "_VOICE_CACHE_LOCK"):
+    _VOICE_CACHE_LOCK = _PEER_VOICE_MOD._VOICE_CACHE_LOCK
+    _VOICE_COUNT_CACHE = _PEER_VOICE_MOD._VOICE_COUNT_CACHE
+    _VOICE_DISCOVER_CACHE = _PEER_VOICE_MOD._VOICE_DISCOVER_CACHE
+    _WAV_DURATION_CACHE = _PEER_VOICE_MOD._WAV_DURATION_CACHE
+else:
+    _VOICE_CACHE_LOCK = threading.RLock()
+    # ws_key -> (tracked_dirs, snapshot, count)
+    _VOICE_COUNT_CACHE: OrderedDict[str, tuple[tuple[str, ...], tuple, int]] = OrderedDict()
+    # ws_key -> (tracked_dirs, snapshot, tuple[VoiceItem, ...])
+    _VOICE_DISCOVER_CACHE: OrderedDict[str, tuple[tuple[str, ...], tuple, tuple["VoiceItem", ...]]] = OrderedDict()
+    # (abs_path_str, mtime_ns, size) -> duration_sec
+    _WAV_DURATION_CACHE: OrderedDict[tuple[str, int, int], float | None] = OrderedDict()
+
+
+def _lru_put(cache: OrderedDict, key, value, maxsize: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > maxsize:
+        cache.popitem(last=False)
+
+
+def invalidate_pack_voice_cache(pack_dir: Path | str | None = None) -> None:
+    """Invalidate cached voice counts, discovery results, and WAV durations.
+
+    Pass ``pack_dir=None`` to clear all entries, or a specific workspace directory
+    to evict only that skin pack's cache entries.
+    """
+    with _VOICE_CACHE_LOCK:
+        if pack_dir is None:
+            _VOICE_COUNT_CACHE.clear()
+            _VOICE_DISCOVER_CACHE.clear()
+            _WAV_DURATION_CACHE.clear()
+            return
+        try:
+            ws_key = str(Path(pack_dir).resolve())
+        except OSError:
+            ws_key = str(pack_dir)
+        _VOICE_COUNT_CACHE.pop(ws_key, None)
+        _VOICE_DISCOVER_CACHE.pop(ws_key, None)
+        prefix = ws_key + os.sep
+        prefix_cf = prefix.casefold()
+        ws_cf = ws_key.casefold()
+        stale_wavs = [
+            k
+            for k in _WAV_DURATION_CACHE
+            if k[0].casefold() == ws_cf or k[0].casefold().startswith(prefix_cf)
+        ]
+        for k in stale_wavs:
+            _WAV_DURATION_CACHE.pop(k, None)
+
+
+def _stat_file_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
+def _dir_mtime_ns(path: Path) -> int | None:
+    try:
+        st = os.stat(path)
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        return int(st.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def _manifest_voice_refs(audio_manifest: dict | None) -> tuple[str, ...]:
+    if not isinstance(audio_manifest, dict):
+        return ()
+    refs: list[str] = []
+    seen: set[str] = set()
+    for route in audio_manifest.get("routes") or []:
+        for variant in route.get("variants") or []:
+            rel = str(variant.get("file") or "").replace("\\", "/").lstrip("./")
+            if rel and rel.casefold() not in seen:
+                seen.add(rel.casefold())
+                refs.append(rel)
+    refs.sort(key=str.casefold)
+    return tuple(refs)
+
+
+def _manifest_meta_signature(audio_manifest: dict | None) -> str:
+    if not isinstance(audio_manifest, dict):
+        return ""
+    meta_parts: dict = {}
+    for key in ("voice_library", "library", "catalog"):
+        if key in audio_manifest:
+            meta_parts[key] = audio_manifest[key]
+    route_meta: list[tuple] = []
+    for route in audio_manifest.get("routes") or []:
+        for variant in route.get("variants") or []:
+            rel = str(variant.get("file") or "").replace("\\", "/").lstrip("./")
+            if not rel:
+                continue
+            route_meta.append(
+                (
+                    rel,
+                    str(variant.get("title") or ""),
+                    str(variant.get("label") or ""),
+                    str(variant.get("sample_name") or ""),
+                    str(variant.get("text") or ""),
+                    str(variant.get("subtitle") or ""),
+                    str(variant.get("transcript") or ""),
+                )
+            )
+    if route_meta:
+        meta_parts["_routes"] = route_meta
+    try:
+        return json.dumps(meta_parts, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    except TypeError:
+        return repr(meta_parts)
+
+
+def _build_voice_snapshot(
+    workspace_dir: Path,
+    tracked_dirs: tuple[str, ...],
+    manifest_refs: tuple[str, ...],
+    *,
+    include_catalog_files: bool,
+    manifest_meta_sig: str = "",
+) -> tuple:
+    lib_dirs_cf = {d.casefold() for d in VOICE_LIBRARY_DIRS}
+    base_dir_mtimes = tuple((d, _dir_mtime_ns(workspace_dir / d)) for d in VOICE_LIBRARY_DIRS)
+    extra_dir_mtimes = tuple((d, _dir_mtime_ns(workspace_dir / d)) for d in tracked_dirs)
+    manifest_file_sig = _stat_file_sig(workspace_dir / "audio-manifest.json")
+
+    external_refs: list[tuple[str, tuple[int, int] | None]] = []
+    for rel in manifest_refs:
+        first_part = rel.split("/", 1)[0].casefold()
+        if first_part not in lib_dirs_cf:
+            external_refs.append((rel, _stat_file_sig(workspace_dir / rel)))
+
+    if not include_catalog_files:
+        return (
+            base_dir_mtimes,
+            extra_dir_mtimes,
+            manifest_file_sig,
+            manifest_refs,
+            tuple(external_refs),
+        )
+
+    catalog_sigs: list[tuple[str, tuple[int, int] | None]] = []
+    for fname in VOICE_CATALOG_FILES:
+        for rel_cand in (fname, f"audio/{fname}", f"voices/{fname}"):
+            catalog_sigs.append((rel_cand, _stat_file_sig(workspace_dir / rel_cand)))
+    return (
+        base_dir_mtimes,
+        extra_dir_mtimes,
+        manifest_file_sig,
+        manifest_refs,
+        tuple(external_refs),
+        manifest_meta_sig,
+        tuple(catalog_sigs),
+    )
+
+
+def _scan_voice_library_wavs(workspace_dir: Path) -> tuple[dict[str, Path], tuple[str, ...]]:
+    """Scan standard voice dirs via os.scandir, skipping _normalized, returning (rel->Path, nested_dirs)."""
+    found: dict[str, Path] = {}
+    nested_dirs: list[str] = []
+    lib_root_names = set(VOICE_LIBRARY_DIRS)
+
+    for dirname in VOICE_LIBRARY_DIRS:
+        sub = workspace_dir / dirname
+        if not sub.is_dir():
+            continue
+        stack: list[tuple[Path, str]] = [(sub, dirname)]
+        while stack:
+            cur_dir, cur_rel = stack.pop()
+            if cur_rel not in lib_root_names:
+                nested_dirs.append(cur_rel)
+            try:
+                with os.scandir(cur_dir) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            for entry in entries:
+                name = entry.name
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        if name == "_normalized":
+                            continue
+                        stack.append((Path(entry.path), f"{cur_rel}/{name}"))
+                    elif entry.is_file(follow_symlinks=True):
+                        if name.casefold().endswith(".wav"):
+                            rel = f"{cur_rel}/{name}"
+                            found.setdefault(rel, Path(entry.path))
+                except OSError:
+                    continue
+
+    nested_dirs.sort()
+    return found, tuple(nested_dirs)
+
 
 @dataclass(frozen=True)
 class VoiceItem:
@@ -167,14 +375,26 @@ def slot_description(logical_slot: str) -> str:
 
 def _wav_duration_seconds(path: Path) -> float | None:
     try:
+        st = os.stat(path)
+        cache_key = (str(path), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+    with _VOICE_CACHE_LOCK:
+        if cache_key in _WAV_DURATION_CACHE:
+            _WAV_DURATION_CACHE.move_to_end(cache_key)
+            return _WAV_DURATION_CACHE[cache_key]
+    duration: float | None = None
+    try:
         with wave.open(str(path), "rb") as wf:
             rate = wf.getframerate()
             frames = wf.getnframes()
             if rate > 0:
-                return round(frames / float(rate), 2)
+                duration = round(frames / float(rate), 2)
     except Exception:
-        return None
-    return None
+        duration = None
+    with _VOICE_CACHE_LOCK:
+        _lru_put(_WAV_DURATION_CACHE, cache_key, duration, _WAV_DURATION_CACHE_MAX)
+    return duration
 
 
 def _friendly_title_from_stem(stem: str) -> str:
@@ -280,37 +500,42 @@ def discover_pack_voices(
     audio_manifest: dict | None = None,
 ) -> list[VoiceItem]:
     """Return every selectable .wav voice file carried by a skin pack workspace."""
-    workspace_dir = workspace_dir.resolve()
+    workspace_dir = Path(workspace_dir).resolve()
+    ws_key = str(workspace_dir)
+    manifest_refs = _manifest_voice_refs(audio_manifest)
+    manifest_meta_sig = _manifest_meta_signature(audio_manifest)
+
+    with _VOICE_CACHE_LOCK:
+        cached = _VOICE_DISCOVER_CACHE.get(ws_key)
+        if cached is not None:
+            tracked_dirs, cached_snap, cached_items = cached
+            cur_snap = _build_voice_snapshot(
+                workspace_dir,
+                tracked_dirs,
+                manifest_refs,
+                include_catalog_files=True,
+                manifest_meta_sig=manifest_meta_sig,
+            )
+            if cur_snap == cached_snap:
+                _VOICE_DISCOVER_CACHE.move_to_end(ws_key)
+                return list(cached_items)
+
     found_relatives: dict[str, Path] = {}
 
     # 1. Include any .wav files referenced in audio-manifest.json
-    if isinstance(audio_manifest, dict):
-        for route in audio_manifest.get("routes") or []:
-            for variant in route.get("variants") or []:
-                rel = str(variant.get("file") or "").replace("\\", "/").lstrip("./")
-                if not rel:
-                    continue
-                p = (workspace_dir / rel).resolve()
-                try:
-                    p.relative_to(workspace_dir)
-                except ValueError:
-                    continue
-                if p.is_file() and p.suffix.casefold() == ".wav":
-                    found_relatives[p.relative_to(workspace_dir).as_posix()] = p
+    for rel in manifest_refs:
+        p = (workspace_dir / rel).resolve()
+        try:
+            p.relative_to(workspace_dir)
+        except ValueError:
+            continue
+        if p.is_file() and p.suffix.casefold() == ".wav":
+            found_relatives[p.relative_to(workspace_dir).as_posix()] = p
 
     # 2. Scan all standard voice directories inside the pack (including extra unmapped lines!)
-    for dirname in VOICE_LIBRARY_DIRS:
-        sub = workspace_dir / dirname
-        if not sub.is_dir():
-            continue
-        for p in sorted(sub.rglob("*.wav")):
-            if not p.is_file():
-                continue
-            rel = p.relative_to(workspace_dir).as_posix()
-            # Skip internal normalized cache folder created on-the-fly
-            if "/_normalized/" in f"/{rel}/":
-                continue
-            found_relatives.setdefault(rel, p)
+    scanned_wavs, tracked_dirs = _scan_voice_library_wavs(workspace_dir)
+    for rel, p in scanned_wavs.items():
+        found_relatives.setdefault(rel, p)
 
     meta_map = _load_optional_catalog_metadata(workspace_dir, audio_manifest)
     items: list[VoiceItem] = []
@@ -330,29 +555,69 @@ def discover_pack_voices(
                 abs_path=abs_path,
             )
         )
+
+    final_snap = _build_voice_snapshot(
+        workspace_dir,
+        tracked_dirs,
+        manifest_refs,
+        include_catalog_files=True,
+        manifest_meta_sig=manifest_meta_sig,
+    )
+    items_tuple = tuple(items)
+    with _VOICE_CACHE_LOCK:
+        _lru_put(
+            _VOICE_DISCOVER_CACHE,
+            ws_key,
+            (tracked_dirs, final_snap, items_tuple),
+            _VOICE_CACHE_MAX_PACKS,
+        )
     return items
 
 
 def count_pack_voices(workspace_dir: Path, audio_manifest: dict | None = None) -> int:
-    """Fast count of .wav voice files available in a skin pack workspace."""
-    workspace_dir = workspace_dir.resolve()
+    """Fast count of .wav voice files available in a skin pack workspace (mtime-cached)."""
+    workspace_dir = Path(workspace_dir).resolve()
+    ws_key = str(workspace_dir)
+    manifest_refs = _manifest_voice_refs(audio_manifest)
+
+    with _VOICE_CACHE_LOCK:
+        cached = _VOICE_COUNT_CACHE.get(ws_key)
+        if cached is not None:
+            tracked_dirs, cached_snap, cached_count = cached
+            cur_snap = _build_voice_snapshot(
+                workspace_dir,
+                tracked_dirs,
+                manifest_refs,
+                include_catalog_files=False,
+            )
+            if cur_snap == cached_snap:
+                _VOICE_COUNT_CACHE.move_to_end(ws_key)
+                return cached_count
+
     seen: set[str] = set()
-    if isinstance(audio_manifest, dict):
-        for route in audio_manifest.get("routes") or []:
-            for variant in route.get("variants") or []:
-                rel = str(variant.get("file") or "").replace("\\", "/").lstrip("./")
-                if rel and (workspace_dir / rel).is_file():
-                    seen.add(rel.casefold())
-    for dirname in VOICE_LIBRARY_DIRS:
-        sub = workspace_dir / dirname
-        if not sub.is_dir():
-            continue
-        for p in sub.rglob("*.wav"):
-            if p.is_file():
-                rel = p.relative_to(workspace_dir).as_posix()
-                if "/_normalized/" not in f"/{rel}/":
-                    seen.add(rel.casefold())
-    return len(seen)
+    for rel in manifest_refs:
+        if (workspace_dir / rel).is_file():
+            seen.add(rel.casefold())
+
+    scanned_wavs, tracked_dirs = _scan_voice_library_wavs(workspace_dir)
+    for rel in scanned_wavs:
+        seen.add(rel.casefold())
+
+    count = len(seen)
+    final_snap = _build_voice_snapshot(
+        workspace_dir,
+        tracked_dirs,
+        manifest_refs,
+        include_catalog_files=False,
+    )
+    with _VOICE_CACHE_LOCK:
+        _lru_put(
+            _VOICE_COUNT_CACHE,
+            ws_key,
+            (tracked_dirs, final_snap, count),
+            _VOICE_CACHE_MAX_PACKS,
+        )
+    return count
 
 
 def ensure_runtime_compatible_wav(

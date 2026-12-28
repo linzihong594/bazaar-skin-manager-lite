@@ -415,6 +415,85 @@ def compose_framed_skin_tile(
     return canvas.resize((out_w, out_h), Image.Resampling.LANCZOS)
 
 
+def compose_selection_overlay_pil(
+    rest_pil: Image.Image,
+    *,
+    selected: bool = False,
+    phys_scale: float = 1.0,
+    width: int = SKIN_TILE_W,
+    height: int = SKIN_TILE_H,
+    radius: int = SKIN_TILE_RADIUS,
+    pad: int = TILE_CANVAS_PAD,
+) -> Image.Image:
+    """Fast lightweight multi-select overlay composited directly onto a cached rest tile PIL."""
+    out = rest_pil.copy().convert("RGBA")
+    cw, ch = out.size
+    sx = cw / float(max(1, width + pad * 2))
+    sy = ch / float(max(1, height + pad * 2))
+    ox = int(round(pad * sx))
+    oy = int(round(pad * sy))
+    card_w = max(1, int(round(width * sx)))
+    card_h = max(1, int(round(height * sy)))
+    r_px = max(2, int(round(radius * sx)))
+    s_avg = max(0.5, (sx + sy) * 0.5)
+
+    overlay = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(overlay)
+
+    if selected:
+        odraw.rounded_rectangle(
+            [ox, oy, ox + card_w - 1, oy + card_h - 1],
+            radius=r_px,
+            fill=(239, 68, 68, 42),
+            outline=(239, 68, 68, 255),
+            width=max(2, int(round(2.8 * s_avg))),
+        )
+        halo_pad = max(1, int(round(s_avg)))
+        odraw.rounded_rectangle(
+            [
+                max(0, ox - halo_pad),
+                max(0, oy - halo_pad),
+                min(cw - 1, ox + card_w - 1 + halo_pad),
+                min(ch - 1, oy + card_h - 1 + halo_pad),
+            ],
+            radius=r_px + halo_pad,
+            outline=(239, 68, 68, 125),
+            width=max(1, int(round(s_avg))),
+        )
+
+    cb_size = max(12, int(round(20 * s_avg)))
+    cb_x = ox + int(round(7 * sx))
+    cb_y = oy + int(round(7 * sy))
+    cb_w = max(1, int(round(1.6 * s_avg)))
+    if selected:
+        odraw.ellipse(
+            [cb_x, cb_y, cb_x + cb_size, cb_y + cb_size],
+            fill=(239, 68, 68, 245),
+            outline=(255, 255, 255, 240),
+            width=cb_w,
+        )
+        odraw.line(
+            [
+                (cb_x + int(cb_size * 0.26), cb_y + int(cb_size * 0.52)),
+                (cb_x + int(cb_size * 0.44), cb_y + int(cb_size * 0.70)),
+                (cb_x + int(cb_size * 0.75), cb_y + int(cb_size * 0.32)),
+            ],
+            fill=(255, 255, 255, 255),
+            width=max(2, int(round(2.2 * s_avg))),
+            joint="curve",
+        )
+    else:
+        odraw.ellipse(
+            [cb_x, cb_y, cb_x + cb_size, cb_y + cb_size],
+            fill=(15, 23, 42, 185),
+            outline=(203, 213, 225, 220),
+            width=cb_w,
+        )
+
+    out.alpha_composite(overlay)
+    return out
+
+
 def render_skin_tile_pil(
     path: Path | None,
     display_title: str,
@@ -622,6 +701,85 @@ def render_import_tile_pil(
     return canvas.resize((out_w, out_h), Image.Resampling.LANCZOS)
 
 
+def compose_selection_overlay_pil(
+    rest_pil: Image.Image,
+    *,
+    selected: bool = False,
+    phys_scale: float = 1.0,
+    width: int = SKIN_TILE_W,
+    height: int = SKIN_TILE_H,
+    radius: int = SKIN_TILE_RADIUS,
+    pad: int = TILE_CANVAS_PAD,
+) -> Image.Image:
+    """Fast lightweight multi-select overlay composited directly onto a cached rest tile PIL."""
+    out = rest_pil.copy().convert("RGBA")
+    cw, ch = out.size
+    sx = cw / float(max(1, width + pad * 2))
+    sy = ch / float(max(1, height + pad * 2))
+    ox = int(round(pad * sx))
+    oy = int(round(pad * sy))
+    card_w = max(1, int(round(width * sx)))
+    card_h = max(1, int(round(height * sy)))
+    r_px = max(2, int(round(radius * sx)))
+    s_avg = max(0.5, (sx + sy) * 0.5)
+
+    overlay = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(overlay)
+
+    if selected:
+        odraw.rounded_rectangle(
+            [ox, oy, ox + card_w - 1, oy + card_h - 1],
+            radius=r_px,
+            fill=(239, 68, 68, 42),
+            outline=(239, 68, 68, 255),
+            width=max(2, int(round(2.8 * s_avg))),
+        )
+        halo_pad = max(1, int(round(s_avg)))
+        odraw.rounded_rectangle(
+            [
+                max(0, ox - halo_pad),
+                max(0, oy - halo_pad),
+                min(cw - 1, ox + card_w - 1 + halo_pad),
+                min(ch - 1, oy + card_h - 1 + halo_pad),
+            ],
+            radius=r_px + halo_pad,
+            outline=(239, 68, 68, 125),
+            width=max(1, int(round(s_avg))),
+        )
+
+    cb_size = max(12, int(round(20 * s_avg)))
+    cb_x = ox + int(round(7 * sx))
+    cb_y = oy + int(round(7 * sy))
+    cb_w = max(1, int(round(1.6 * s_avg)))
+    if selected:
+        odraw.ellipse(
+            [cb_x, cb_y, cb_x + cb_size, cb_y + cb_size],
+            fill=(239, 68, 68, 245),
+            outline=(255, 255, 255, 240),
+            width=cb_w,
+        )
+        odraw.line(
+            [
+                (cb_x + int(cb_size * 0.26), cb_y + int(cb_size * 0.52)),
+                (cb_x + int(cb_size * 0.44), cb_y + int(cb_size * 0.70)),
+                (cb_x + int(cb_size * 0.75), cb_y + int(cb_size * 0.32)),
+            ],
+            fill=(255, 255, 255, 255),
+            width=max(2, int(round(2.2 * s_avg))),
+            joint="curve",
+        )
+    else:
+        odraw.ellipse(
+            [cb_x, cb_y, cb_x + cb_size, cb_y + cb_size],
+            fill=(15, 23, 42, 185),
+            outline=(203, 213, 225, 220),
+            width=cb_w,
+        )
+
+    out.alpha_composite(overlay)
+    return out
+
+
 def render_import_tile(
     *,
     width: int = SKIN_TILE_W,
@@ -705,7 +863,7 @@ def render_hero_badge_avatar(
     return ctk.CTkImage(light_image=img_2x, dark_image=img_2x, size=(size, size))
 
 
-def render_hero_slot_watermark(
+def render_hero_slot_watermark_pil(
     path: Path,
     *,
     width: int = 92,
@@ -716,8 +874,8 @@ def render_hero_slot_watermark(
     border_width: int = 2,
     corner_radius: int = 9,
     max_alpha: float = 0.42,
-) -> ctk.CTkImage:
-    """Render a border-flush, full-height hero avatar watermark seamlessly matching CTkFrame's right cap."""
+) -> Image.Image:
+    """Render a border-flush, full-height 2x hero avatar watermark PIL image (vectorized gradient)."""
     from PIL import ImageChops
 
     # Render at 4x supersampling then downsample to 2x for razor-sharp rounded border & portrait edges.
@@ -767,17 +925,21 @@ def render_hero_slot_watermark(
     layer.paste(avatar, (ox, bw))
 
     # Smooth horizontal fade from left edge of portrait (0%) into full subtle watermark (max_alpha)
-    grad = Image.new("L", (cw, ch), 0)
-    gp = grad.load()
+    # Vectorized 1px strip + resize replaces O(cw * ch) nested Python pixel loops.
     fade_start = max(0, ox)
     fade_end = min(cw - bw, ox + int(sq * 0.46))
     span = max(1, fade_end - fade_start)
-    for x in range(fade_start, cw - bw + 1):
+    row_bytes = bytearray(cw)
+    x_stop = min(cw, cw - bw + 1)
+    for x in range(fade_start, x_stop):
         t = min(1.0, (x - fade_start) / span)
         t = t * t * (3.0 - 2.0 * t)
-        a = int(round(255 * max_alpha * t))
-        for y in range(bw, ch - bw):
-            gp[x, y] = a
+        row_bytes[x] = max(0, min(255, int(round(255 * max_alpha * t))))
+    grad_1px = Image.frombytes("L", (cw, 1), bytes(row_bytes))
+    grad = Image.new("L", (cw, ch), 0)
+    if inner_h > 0:
+        grad_strip = grad_1px.resize((cw, inner_h), Image.Resampling.BILINEAR)
+        grad.paste(grad_strip, (0, bw))
 
     # Clip strictly to the inner rounded-right slot shape AND preserve portrait's own alpha
     # (essential for transparent-background native skin cutouts!)
@@ -806,5 +968,31 @@ def render_hero_slot_watermark(
     border_layer = Image.new("RGBA", (cw, ch), hex_to_rgba(border_hex, 255))
     canvas.paste(border_layer, (0, 0), border_ring)
 
-    img_2x = canvas.resize((width * 2, height * 2), Image.Resampling.LANCZOS)
+    return canvas.resize((width * 2, height * 2), Image.Resampling.LANCZOS)
+
+
+def render_hero_slot_watermark(
+    path: Path,
+    *,
+    width: int = 92,
+    height: int = 64,
+    bg_hex: str = "#0F141D",
+    border_hex: str = "#3B4C66",
+    outer_bg_hex: str = "#131822",
+    border_width: int = 2,
+    corner_radius: int = 9,
+    max_alpha: float = 0.42,
+) -> ctk.CTkImage:
+    """Render a border-flush, full-height hero avatar watermark seamlessly matching CTkFrame's right cap."""
+    img_2x = render_hero_slot_watermark_pil(
+        path,
+        width=width,
+        height=height,
+        bg_hex=bg_hex,
+        border_hex=border_hex,
+        outer_bg_hex=outer_bg_hex,
+        border_width=border_width,
+        corner_radius=corner_radius,
+        max_alpha=max_alpha,
+    )
     return ctk.CTkImage(light_image=img_2x, dark_image=img_2x, size=(width, height))

@@ -23,23 +23,33 @@ namespace BazaarSpineTrigger
         internal static BepInEx.Logging.ManualLogSource Log;
         internal static Plugin Instance;
 
+        private static bool _audioListenerResolved;
+        private static Type _audioListenerType;
+        private static PropertyInfo _audioListenerPauseProp;
+        private static PropertyInfo _audioListenerVolumeProp;
+
         private Harmony _harmony;
         private Behaviour _fallbackAudioListener;
         private bool _loggedFallbackAudioListener;
-        private float _nextAudioListenerCheck;
+        private int _lastAudioListenerCheckFrame = -1;
         private float _nextConfigHotReloadCheck;
         private float _nextPortraitScanCheck;
         private int _appliedConfigGeneration;
+
+        private const float ConfigFallbackPollInterval = 5.0f;
 
         private void Awake()
         {
             Instance = this;
             Log = Logger;
+            TriggerConfig.StartWatcher();
             TriggerConfig.ReloadIfNeeded(true);
             _appliedConfigGeneration = TriggerConfig.Generation;
+            _nextConfigHotReloadCheck = Time.unscaledTime + ConfigFallbackPollInterval;
             AnimatedPortraitHelper.PreheatAsync();
+            LiveSpinePortraitHelper.PreheatAsync();
             SceneManager.sceneLoaded += OnSceneLoaded;
-            EnsureAudioListener();
+            EnsureAudioListener(true);
 
             _harmony = new Harmony(PluginGuid);
             try
@@ -62,28 +72,28 @@ namespace BazaarSpineTrigger
 
         private void Start()
         {
-            EnsureAudioListener();
+            EnsureAudioListener(true);
+            if (TriggerConfig.LivePortraitEnabled && TriggerConfig.LivePortraitRuleCount > 0)
+            {
+                LiveSpinePortraitHelper.TryCaptureMaterialFromScene();
+            }
         }
 
         private void Update()
         {
-            if (Time.unscaledTime >= _nextAudioListenerCheck)
+            if (TriggerConfig.IsDirty || Time.unscaledTime >= _nextConfigHotReloadCheck)
             {
-                _nextAudioListenerCheck = Time.unscaledTime + 2.0f;
-                EnsureAudioListener();
+                _nextConfigHotReloadCheck = Time.unscaledTime + ConfigFallbackPollInterval;
+                TriggerConfig.ReloadIfNeeded(false);
             }
-            if (Time.unscaledTime >= _nextConfigHotReloadCheck)
+            int currentGen = TriggerConfig.Generation;
+            if (currentGen != _appliedConfigGeneration)
             {
-                _nextConfigHotReloadCheck = Time.unscaledTime + 0.75f;
-                TriggerConfig.ReloadIfNeeded(true);
-                int currentGen = TriggerConfig.Generation;
-                if (currentGen != _appliedConfigGeneration)
-                {
-                    _appliedConfigGeneration = currentGen;
-                    ScenePlacementHelper.ReapplyAllLive();
-                    LiveSpinePortraitHelper.ReapplyAllLive();
-                    AnimatedPortraitHelper.PreheatAsync();
-                }
+                _appliedConfigGeneration = currentGen;
+                ScenePlacementHelper.ReapplyAllLive();
+                LiveSpinePortraitHelper.ReapplyAllLive();
+                AnimatedPortraitHelper.PreheatAsync();
+                LiveSpinePortraitHelper.PreheatAsync();
             }
             if (AnimatedPortraitHelper.ShouldScan && Time.unscaledTime >= _nextPortraitScanCheck)
             {
@@ -95,12 +105,17 @@ namespace BazaarSpineTrigger
         private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
         {
             AnimatedPortraitHelper.OnSceneLoaded();
-            EnsureAudioListener();
+            EnsureAudioListener(true);
+            if (TriggerConfig.LivePortraitEnabled && TriggerConfig.LivePortraitRuleCount > 0)
+            {
+                LiveSpinePortraitHelper.TryCaptureMaterialFromScene();
+            }
         }
 
         private void OnDestroy()
         {
             SceneManager.sceneLoaded -= OnSceneLoaded;
+            TriggerConfig.DisposeWatcher();
             LiveSpinePortraitHelper.ClearAll();
             AnimatedPortraitHelper.ClearAll();
             SpineAnimationHelper.ClearCache();
@@ -110,11 +125,34 @@ namespace BazaarSpineTrigger
             }
         }
 
-        internal void EnsureAudioListener()
+        private static void EnsureAudioListenerBindings()
+        {
+            if (_audioListenerResolved)
+            {
+                return;
+            }
+            _audioListenerResolved = true;
+            _audioListenerType = AccessTools.TypeByName("UnityEngine.AudioListener");
+            if (_audioListenerType != null)
+            {
+                _audioListenerPauseProp = AccessTools.Property(_audioListenerType, "pause");
+                _audioListenerVolumeProp = AccessTools.Property(_audioListenerType, "volume");
+            }
+        }
+
+        internal void EnsureAudioListener(bool force = true)
         {
             try
             {
-                Type listenerType = AccessTools.TypeByName("UnityEngine.AudioListener");
+                int frame = Time.frameCount;
+                if (!force && _lastAudioListenerCheckFrame == frame)
+                {
+                    return;
+                }
+                _lastAudioListenerCheckFrame = frame;
+
+                EnsureAudioListenerBindings();
+                Type listenerType = _audioListenerType;
                 if (listenerType == null)
                 {
                     return;
@@ -162,22 +200,20 @@ namespace BazaarSpineTrigger
                 }
 
                 // Ensure global Unity AudioListener is unpaused and audible
-                PropertyInfo pauseProp = AccessTools.Property(listenerType, "pause");
-                if (pauseProp != null && pauseProp.CanWrite)
+                if (_audioListenerPauseProp != null && _audioListenerPauseProp.CanWrite)
                 {
-                    object paused = pauseProp.GetValue(null, null);
+                    object paused = _audioListenerPauseProp.GetValue(null, null);
                     if (paused is bool && (bool)paused)
                     {
-                        pauseProp.SetValue(null, false, null);
+                        _audioListenerPauseProp.SetValue(null, false, null);
                     }
                 }
-                PropertyInfo volProp = AccessTools.Property(listenerType, "volume");
-                if (volProp != null && volProp.CanWrite)
+                if (_audioListenerVolumeProp != null && _audioListenerVolumeProp.CanWrite)
                 {
-                    object volObj = volProp.GetValue(null, null);
+                    object volObj = _audioListenerVolumeProp.GetValue(null, null);
                     if (volObj is float && (float)volObj <= 0.001f)
                     {
-                        volProp.SetValue(null, 1.0f, null);
+                        _audioListenerVolumeProp.SetValue(null, 1.0f, null);
                     }
                 }
 
@@ -203,6 +239,69 @@ namespace BazaarSpineTrigger
             if (Instance != null && routine != null)
             {
                 Instance.StartCoroutine(routine);
+            }
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class AudioSourcePlayListenerPatch
+    {
+        private static Type _audioSourceType;
+
+        private static bool Prepare()
+        {
+            _audioSourceType = AccessTools.TypeByName("UnityEngine.AudioSource");
+            return TargetMethod() != null;
+        }
+
+        private static MethodBase TargetMethod()
+        {
+            return _audioSourceType == null
+                ? null
+                : AccessTools.Method(_audioSourceType, "Play", Type.EmptyTypes);
+        }
+
+        private static void Prefix()
+        {
+            Plugin inst = Plugin.Instance;
+            if (inst != null)
+            {
+                inst.EnsureAudioListener(false);
+            }
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class AudioSourcePlayOneShotListenerPatch
+    {
+        private static Type _audioSourceType;
+        private static Type _audioClipType;
+
+        private static bool Prepare()
+        {
+            _audioSourceType = AccessTools.TypeByName("UnityEngine.AudioSource");
+            _audioClipType = AccessTools.TypeByName("UnityEngine.AudioClip");
+            return TargetMethod() != null;
+        }
+
+        private static MethodBase TargetMethod()
+        {
+            if (_audioSourceType == null || _audioClipType == null)
+            {
+                return null;
+            }
+            return AccessTools.Method(
+                _audioSourceType,
+                "PlayOneShot",
+                new Type[] { _audioClipType, typeof(float) });
+        }
+
+        private static void Prefix()
+        {
+            Plugin inst = Plugin.Instance;
+            if (inst != null)
+            {
+                inst.EnsureAudioListener(false);
             }
         }
     }

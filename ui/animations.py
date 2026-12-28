@@ -517,24 +517,26 @@ class SmoothScrollController:
             self._tick_job = self._root.after(FRAME_MS, self._tick)
 
 
-def render_spinner_frames_pil(
+_DEFAULT_SPINNER_FRAMES = 20
+_SPINNER_TICK_MS = 30
+
+
+def _build_spinner_template(
     size_px: int,
     *,
     bg_hex: str = "#141A24",
     track_hex: str = "#243044",
     arc_color_hex: str = ACCENT_BLUE,
     head_color_hex: str = "#93C5FD",
-    frame_count: int = 36,
-) -> list[Image.Image]:
-    """Pre-render 2x supersampled antialiased luminous rotating loading ring frames."""
+) -> tuple[Image.Image, Image.Image, int]:
+    """Build reusable base track + single tapered arc template (1.5x supersampled)."""
     size_px = max(16, int(size_px))
-    S = size_px * 2
+    S = max(24, int(round(size_px * 1.5)))
     cx = cy = S / 2.0
-    stroke = max(4.0, S * 0.095)
-    radius = (S - stroke) / 2.0 - 3.0
+    stroke = max(3.0, S * 0.095)
+    radius = (S - stroke) / 2.0 - 2.0
     r_dot = stroke / 2.0
 
-    # Pre-draw subtle circular background track once
     base = Image.new("RGBA", (S, S), hex_to_rgba(bg_hex, 255))
     bdraw = ImageDraw.Draw(base)
     bdraw.ellipse(
@@ -543,39 +545,75 @@ def render_spinner_frames_pil(
         width=max(2, round(stroke)),
     )
 
+    arc_layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    adraw = ImageDraw.Draw(arc_layer)
     arc_span_deg = 245.0
-    samples = 72
-    frames: list[Image.Image] = []
-    for f_idx in range(frame_count):
-        head_deg = (f_idx * (360.0 / frame_count)) - 90.0
-        img = base.copy()
-        arc_layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-        adraw = ImageDraw.Draw(arc_layer)
-        # Draw smooth tapered glowing arc from tail (0) to bright round-capped head (1)
-        for s_idx in range(samples + 1):
-            frac = s_idx / samples  # 0 = tail, 1 = head
-            ang_deg = head_deg - arc_span_deg * (1.0 - frac)
-            rad = math.radians(ang_deg)
-            px = cx + radius * math.cos(rad)
-            py = cy + radius * math.sin(rad)
-            alpha = int(round(255 * (frac ** 1.65)))
-            if alpha <= 2:
-                continue
-            col_hex = lerp_hex(arc_color_hex, head_color_hex, max(0.0, (frac - 0.55) / 0.45))
-            dot_r = r_dot * (0.62 + 0.38 * frac)
-            adraw.ellipse(
-                [px - dot_r, py - dot_r, px + dot_r, py + dot_r],
-                fill=hex_to_rgba(col_hex, alpha),
-            )
-        img.alpha_composite(arc_layer)
-        frames.append(img.resize((size_px, size_px), Image.Resampling.LANCZOS))
-    return frames
+    samples = 36
+    head_deg = -90.0
+    for s_idx in range(samples + 1):
+        frac = s_idx / samples
+        ang_deg = head_deg - arc_span_deg * (1.0 - frac)
+        rad = math.radians(ang_deg)
+        px = cx + radius * math.cos(rad)
+        py = cy + radius * math.sin(rad)
+        alpha = int(round(255 * (frac ** 1.65)))
+        if alpha <= 2:
+            continue
+        col_hex = lerp_hex(arc_color_hex, head_color_hex, max(0.0, (frac - 0.55) / 0.45))
+        dot_r = r_dot * (0.62 + 0.38 * frac)
+        adraw.ellipse(
+            [px - dot_r, py - dot_r, px + dot_r, py + dot_r],
+            fill=hex_to_rgba(col_hex, alpha),
+        )
+    return base, arc_layer, size_px
+
+
+def _render_single_spinner_frame(
+    base: Image.Image,
+    arc_template: Image.Image,
+    size_px: int,
+    angle_deg: float,
+) -> Image.Image:
+    """Compose one rotated loading-ring frame from the cached arc template."""
+    img = base.copy()
+    if abs(angle_deg) > 1e-4:
+        rotated = arc_template.rotate(-angle_deg, resample=Image.Resampling.BILINEAR)
+    else:
+        rotated = arc_template
+    img.alpha_composite(rotated)
+    return img.resize((size_px, size_px), Image.Resampling.BILINEAR)
+
+
+def render_spinner_frames_pil(
+    size_px: int,
+    *,
+    bg_hex: str = "#141A24",
+    track_hex: str = "#243044",
+    arc_color_hex: str = ACCENT_BLUE,
+    head_color_hex: str = "#93C5FD",
+    frame_count: int = _DEFAULT_SPINNER_FRAMES,
+) -> list[Image.Image]:
+    """Render antialiased luminous rotating loading ring frames from a single arc template."""
+    frame_count = max(1, int(frame_count))
+    base, arc_template, out_size = _build_spinner_template(
+        size_px,
+        bg_hex=bg_hex,
+        track_hex=track_hex,
+        arc_color_hex=arc_color_hex,
+        head_color_hex=head_color_hex,
+    )
+    step = 360.0 / frame_count
+    return [
+        _render_single_spinner_frame(base, arc_template, out_size, f_idx * step)
+        for f_idx in range(frame_count)
+    ]
 
 
 class LoadingRingOverlay(ctk.CTkFrame):
-    """Centered dark frosted loading card with a 60fps luminous rotating ring."""
+    """Centered dark frosted loading card with a smooth lazily-cached rotating ring."""
 
     _BG = "#141A24"
+    _FRAME_COUNT = _DEFAULT_SPINNER_FRAMES
 
     def __init__(self, master: tk.Misc, *, ring_size: int = 54) -> None:
         super().__init__(
@@ -591,7 +629,8 @@ class LoadingRingOverlay(ctk.CTkFrame):
         self.grid_propagate(False)
         self.grid_columnconfigure(0, weight=1)
         self._ring_logical_size = ring_size
-        self._frames: list[ImageTk.PhotoImage] = []
+        self._frames: list[ImageTk.PhotoImage | None] = []
+        self._spinner_template: tuple[Image.Image, Image.Image, int] | None = None
         self._frames_scale: float = -1.0
         self._frame_idx: int = 0
         self._anim_job: str | None = None
@@ -627,7 +666,7 @@ class LoadingRingOverlay(ctk.CTkFrame):
     def is_visible(self) -> bool:
         return self._visible
 
-    def _ensure_frames(self) -> list[ImageTk.PhotoImage]:
+    def _ensure_template(self) -> None:
         try:
             scale = float(ctk.ScalingTracker.get_widget_scaling(self))
             if scale <= 0.25:
@@ -635,22 +674,35 @@ class LoadingRingOverlay(ctk.CTkFrame):
         except Exception:
             scale = 1.0
         r_scale = round(scale, 3)
-        if self._frames and self._frames_scale == r_scale:
-            return self._frames
+        if self._spinner_template is not None and self._frames_scale == r_scale:
+            return
         phys = max(24, round(self._ring_logical_size * scale))
-        pil_frames = render_spinner_frames_pil(phys, bg_hex=self._BG, frame_count=36)
-        self._frames = [ImageTk.PhotoImage(im, master=self) for im in pil_frames]
+        self._spinner_template = _build_spinner_template(phys, bg_hex=self._BG)
+        self._frames = [None] * self._FRAME_COUNT
         self._frames_scale = r_scale
-        return self._frames
+
+    def _get_frame(self, idx: int) -> ImageTk.PhotoImage | None:
+        self._ensure_template()
+        if not self._frames or self._spinner_template is None:
+            return None
+        slot = idx % len(self._frames)
+        photo = self._frames[slot]
+        if photo is None:
+            base, arc_template, out_size = self._spinner_template
+            angle = slot * (360.0 / len(self._frames))
+            pil_img = _render_single_spinner_frame(base, arc_template, out_size, angle)
+            photo = ImageTk.PhotoImage(pil_img, master=self)
+            self._frames[slot] = photo
+        return photo
 
     def show(self, title: str, subtitle: str = "请稍候，请勿关闭窗口") -> None:
-        frames = self._ensure_frames()
         self._title_label.configure(text=title)
         self._sub_label.configure(text=subtitle)
         self._frame_idx = 0
-        if frames:
-            self._ring_label.configure(image=frames[0])
-            self._ring_label._current_photo = frames[0]  # type: ignore[attr-defined]
+        first = self._get_frame(0)
+        if first is not None:
+            self._ring_label.configure(image=first)
+            self._ring_label._current_photo = first  # type: ignore[attr-defined]
         self._visible = True
         self.place(relx=0.5, rely=0.5, anchor="center")
         self.lift()
@@ -683,7 +735,7 @@ class LoadingRingOverlay(ctk.CTkFrame):
     def _start_spin(self) -> None:
         self.stop()
         if self._visible and self._frames:
-            self._anim_job = self.after(20, self._tick_spin)
+            self._anim_job = self.after(_SPINNER_TICK_MS, self._tick_spin)
 
     def _tick_spin(self) -> None:
         self._anim_job = None
@@ -695,11 +747,13 @@ class LoadingRingOverlay(ctk.CTkFrame):
         except Exception:
             return
         self._frame_idx = (self._frame_idx + 1) % len(self._frames)
-        photo = self._frames[self._frame_idx]
+        photo = self._get_frame(self._frame_idx)
+        if photo is None:
+            return
         try:
             self._ring_label.configure(image=photo)
             self._ring_label._current_photo = photo  # type: ignore[attr-defined]
         except Exception:
             return
-        self._anim_job = self.after(20, self._tick_spin)
+        self._anim_job = self.after(_SPINNER_TICK_MS, self._tick_spin)
 

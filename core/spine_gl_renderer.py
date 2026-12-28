@@ -6,11 +6,23 @@ from __future__ import annotations
 import array
 import ctypes
 from ctypes import wintypes
+from functools import lru_cache
 from pathlib import Path
+import struct
 
 from PIL import Image
 
 from spine_runtime import EvaluatedFrame, SpineSkeletonRuntime
+
+
+@lru_cache(maxsize=256)
+def _float_packer(count: int) -> struct.Struct:
+    return struct.Struct(f"={count}f")
+
+
+@lru_cache(maxsize=256)
+def _uint_packer(count: int) -> struct.Struct:
+    return struct.Struct(f"={count}I")
 
 # OpenGL constants
 GL_COLOR_BUFFER_BIT = 0x00004000
@@ -112,6 +124,10 @@ class SpineGLRenderer:
         self._bg_texture: int = 0
         self._custom_bg_texture: int = 0
         self._read_buf = None
+        # Reusable scratch vertex/UV/index buffers (grown on demand, never reallocated per slot)
+        self._vertex_buf = array.array("f")
+        self._uv_buf = array.array("f")
+        self._index_buf = array.array("I")
 
         # Use dedicated WinDLL handles so argtypes/restype mutations never collide
         # with global ctypes.windll singletons used by Tkinter or other modules.
@@ -419,6 +435,64 @@ class SpineGLRenderer:
             else:
                 gl.glBlendFunc(src, GL_ONE_MINUS_SRC_ALPHA)
 
+    def _fill_float_buffer(self, buf: array.array, values) -> int:
+        """Populate a reusable float32 array in-place (growing capacity only as needed) and return its address."""
+        if isinstance(values, array.array) and values.typecode == "f":
+            addr, _ = values.buffer_info()
+            return addr
+        n = len(values)
+        if len(buf) < n:
+            new_cap = max(256, n, len(buf) * 2)
+            buf.extend([0.0] * (new_cap - len(buf)))
+        if n <= 4096:
+            _float_packer(n).pack_into(buf, 0, *values)
+        else:
+            struct.pack_into(f"={n}f", buf, 0, *values)
+        addr, _ = buf.buffer_info()
+        return addr
+
+    def _fill_uint_buffer(self, buf: array.array, values) -> int:
+        """Populate a reusable uint32 array in-place (growing capacity only as needed) and return its address."""
+        if isinstance(values, array.array) and values.typecode == "I":
+            addr, _ = values.buffer_info()
+            return addr
+        n = len(values)
+        if len(buf) < n:
+            new_cap = max(256, n, len(buf) * 2)
+            buf.extend([0] * (new_cap - len(buf)))
+        if n <= 4096:
+            _uint_packer(n).pack_into(buf, 0, *values)
+        else:
+            struct.pack_into(f"={n}I", buf, 0, *values)
+        addr, _ = buf.buffer_info()
+        return addr
+
+    def _read_buf_to_image(self, width: int, height: int, *, copy: bool = True) -> Image.Image:
+        """Build a top-down RGBA PIL image directly from ``self._read_buf`` without an intermediate ``bytes`` copy.
+
+        When ``copy=True`` (the default), returns an independent pixel copy safe across
+        subsequent ``render_viewport`` calls (halving the previous ``bytes()`` + ``.copy()`` copies).
+        When ``copy=False``, returns a zero-copy view over ``self._read_buf`` for callers that
+        immediately consume the frame before the next render.
+        """
+        img = Image.frombuffer(
+            "RGBA", (width, height), self._read_buf, "raw", "RGBA", 0, -1
+        )
+        return img.copy() if copy else img
+
+    def set_background(self, image: Image.Image | None) -> None:
+        """Upload or clear the primary background texture (supports deferred async background load)."""
+        if self._closed:
+            return
+        self._make_current()
+        if self._bg_texture:
+            self._gl.glDeleteTextures(1, ctypes.byref(ctypes.c_uint(self._bg_texture)))
+            self._bg_texture = 0
+        if image is not None:
+            self._bg_texture = self._upload_pil_image(
+                image if image.mode == "RGBA" else image.convert("RGBA")
+            )
+
     def set_custom_background(self, image: Image.Image | None) -> None:
         """Upload or clear a secondary background texture (used for live portrait preview)."""
         if self._closed:
@@ -428,7 +502,9 @@ class SpineGLRenderer:
             self._gl.glDeleteTextures(1, ctypes.byref(ctypes.c_uint(self._custom_bg_texture)))
             self._custom_bg_texture = 0
         if image is not None:
-            self._custom_bg_texture = self._upload_pil_image(image.convert("RGBA"))
+            self._custom_bg_texture = self._upload_pil_image(
+                image if image.mode == "RGBA" else image.convert("RGBA")
+            )
 
     def render_viewport(
         self,
@@ -442,6 +518,7 @@ class SpineGLRenderer:
         bg_rect: tuple[int, int, int, int] | None = None,
         clear_rgba: tuple[float, float, float, float] = (17 / 255, 21 / 255, 28 / 255, 1.0),
         use_custom_bg: bool = False,
+        copy: bool = True,
     ) -> Image.Image:
         """Render background + Spine frame directly into a (width, height) RGBA PIL image."""
         self._make_current()
@@ -515,8 +592,7 @@ class SpineGLRenderer:
                     gl.glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE)
                     gl.glDisable(GL_TEXTURE_2D)
                     gl.glDisableClientState(GL_TEXTURE_COORD_ARRAY)
-                    v_arr = array.array("f", verts)
-                    v_addr, _ = v_arr.buffer_info()
+                    v_addr = self._fill_float_buffer(self._vertex_buf, verts)
                     gl.glVertexPointer(2, GL_FLOAT, 0, v_addr)
                     gl.glDrawArrays(GL_TRIANGLE_FAN, 0, len(verts) // 2)
                     gl.glEnableClientState(GL_TEXTURE_COORD_ARRAY)
@@ -545,19 +621,14 @@ class SpineGLRenderer:
             else:
                 gl.glColor4f(item.r, item.g, item.b, item.a)
 
-            v_arr = array.array("f", item.vertices)
-            u_arr = item.uvs_arr if item.uvs_arr is not None else array.array("f", item.uvs)
-            i_arr = (
-                item.triangles_arr
-                if item.triangles_arr is not None
-                else array.array("I", item.triangles)
-            )
-            v_addr, _ = v_arr.buffer_info()
-            u_addr, _ = u_arr.buffer_info()
-            i_addr, _ = i_arr.buffer_info()
+            v_addr = self._fill_float_buffer(self._vertex_buf, item.vertices)
+            u_src = item.uvs_arr if item.uvs_arr is not None else item.uvs
+            i_src = item.triangles_arr if item.triangles_arr is not None else item.triangles
+            u_addr = self._fill_float_buffer(self._uv_buf, u_src)
+            i_addr = self._fill_uint_buffer(self._index_buf, i_src)
             gl.glVertexPointer(2, GL_FLOAT, 0, v_addr)
             gl.glTexCoordPointer(2, GL_FLOAT, 0, u_addr)
-            gl.glDrawElements(GL_TRIANGLES, len(i_arr), GL_UNSIGNED_INT, i_addr)
+            gl.glDrawElements(GL_TRIANGLES, len(i_src), GL_UNSIGNED_INT, i_addr)
 
         gl.glDisable(GL_STENCIL_TEST)
         gl.glDisableClientState(GL_TEXTURE_COORD_ARRAY)
@@ -566,9 +637,7 @@ class SpineGLRenderer:
         gl.glPixelStorei(GL_PACK_ALIGNMENT, 1)
         gl.glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, self._read_buf)
         # Flip vertically (OpenGL bottom-up -> PIL top-down) via negative stride
-        return Image.frombuffer(
-            "RGBA", (width, height), bytes(self._read_buf), "raw", "RGBA", 0, -1
-        ).copy()
+        return self._read_buf_to_image(width, height, copy=copy)
 
     def close(self) -> None:
         if self._closed:
