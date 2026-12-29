@@ -1,7 +1,12 @@
 ﻿param(
-    [string]$Version = ""
+    [string]$Version = "",
+    [ValidateSet("onefile", "onedir")]
+    [string]$PackageMode = "onefile",
+    [switch]$OneDir
 )
 
+if ($OneDir) { $PackageMode = "onedir" }
+$modeFlag = if ($PackageMode -eq "onedir") { "--onedir" } else { "--onefile" }
 $ErrorActionPreference = "Stop"
 $root = [IO.Path]::GetFullPath((Split-Path -Parent $MyInvocation.MyCommand.Path))
 $python = Join-Path $root ".venv\Scripts\python.exe"
@@ -18,7 +23,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     $Version = (& $python -c "import sys; sys.path.insert(0, r'$root\core'); import updater; print(updater.APP_VERSION)").Trim()
 }
 $cleanVersion = $Version.Trim().TrimStart("v", "V")
-if ([string]::IsNullOrWhiteSpace($cleanVersion)) {
+if ($cleanVersion -notmatch '^[a-zA-Z0-9][a-zA-Z0-9._+-]*$' -or $cleanVersion.EndsWith(".")) {
     throw "Could not determine valid version string."
 }
 $exeBaseName = "BazaarSkinManagerLite-v$cleanVersion"
@@ -35,10 +40,39 @@ if (-not (Test-Path -LiteralPath $iconFile)) {
 
 New-Item -ItemType Directory -Force -Path $distDir, $workDir, $specDir | Out-Null
 
+# Keep other versions and the alternate package mode intact. PyInstaller
+# recursively replaces its onedir target with --noconfirm.
+if ((Get-Item -LiteralPath $distDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    throw "Refusing to build into a linked dist directory: $distDir"
+}
+$outputDir = $distDir
+if ($PackageMode -eq "onedir") {
+    $outputDir = Join-Path $distDir $exeBaseName
+    if (Test-Path -LiteralPath $outputDir) {
+        $dir = Get-Item -LiteralPath $outputDir -Force
+        if (($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            !(Test-Path -LiteralPath (Join-Path $outputDir "$exeBaseName.exe") -PathType Leaf) -or
+            (Get-ChildItem -LiteralPath $outputDir -Force | Where-Object {
+                $_.Name -notin @("$exeBaseName.exe", "_internal") -or
+                ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+            })) {
+            throw "Refusing to replace unrecognized output directory: $outputDir"
+        }
+    }
+}
+
+$exe = Join-Path $outputDir "$exeBaseName.exe"
+if (Test-Path -LiteralPath $exe) {
+    $oldExe = Get-Item -LiteralPath $exe -Force
+    if ($oldExe.PSIsContainer -or ($oldExe.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Refusing to replace a directory or link: $exe"
+    }
+}
+
 & $python -m PyInstaller `
     --noconfirm `
     --clean `
-    --onefile `
+    $modeFlag `
     --windowed `
     --icon "$iconFile" `
     --name "$exeBaseName" `
@@ -70,6 +104,8 @@ New-Item -ItemType Directory -Force -Path $distDir, $workDir, $specDir | Out-Nul
     --hidden-import core.spine_gl_renderer `
     --hidden-import spine_static_preview `
     --hidden-import mod_studio_core `
+    --hidden-import scene_layout_model `
+    --hidden-import core.scene_layout_model `
     --hidden-import portrait_frame `
     --hidden-import portrait_3d_generator `
     --hidden-import core.portrait_3d_generator `
@@ -101,14 +137,6 @@ if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller build failed with exit code $LASTEXITCODE"
 }
 
-$exe = Join-Path $distDir "$exeBaseName.exe"
-# Remove superseded local manager EXEs so dist/ stays canonical
-Get-ChildItem -LiteralPath $distDir -File -Filter "*.exe" -ErrorAction SilentlyContinue | Where-Object {
-    $_.FullName -ne $exe -and (
-        $_.Name -eq "大巴扎Mod皮肤管理器.exe" -or
-        $_.Name -match "^BazaarSkinManagerLite-v?\d+(\.\d+)+\.exe$"
-    )
-} | Remove-Item -Force -ErrorAction SilentlyContinue
 $info = Get-Item -LiteralPath $exe
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
 Write-Host "Built: $exe ($([math]::Round($info.Length / 1MB, 2)) MB)"

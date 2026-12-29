@@ -155,6 +155,17 @@ namespace BazaarSpineTrigger
             }
         }
 
+        internal void ReleaseRegistration()
+        {
+            if ((_spriteRenderer != null || _uiImage != null) &&
+                _origSprite != null && object.ReferenceEquals(GetCurrentSprite(), _lastAssigned))
+            {
+                SetCurrentSprite(_origSprite);
+            }
+            _clip = null;
+            _lastAssigned = null;
+        }
+
         private void ApplyFrame(int index)
         {
             if (_clip == null || !_clip.IsAlive())
@@ -252,6 +263,13 @@ namespace BazaarSpineTrigger
         private static Type _uiImageType;
         private static PropertyInfo _uiImageSpriteProp;
         private static float _scanUntilTime;
+        private static float _nextScan;
+        private static int _attempt;
+        private static readonly HashSet<int> Matched = new HashSet<int>();
+        private static readonly HashSet<AnimatedPortraitDriver> Attached =
+            new HashSet<AnimatedPortraitDriver>();
+        private static readonly Dictionary<int, KeyValuePair<string, Sprite>> LocalSprites =
+            new Dictionary<int, KeyValuePair<string, Sprite>>();
 
         public static bool HasRegisteredSprites
         {
@@ -260,12 +278,19 @@ namespace BazaarSpineTrigger
 
         public static bool ShouldScan
         {
-            get { return RegisteredSprites.Count > 0 && Time.unscaledTime <= _scanUntilTime; }
+            get
+            {
+                return RegisteredSprites.Count > 0 && Time.unscaledTime >= _nextScan &&
+                    Time.unscaledTime < _scanUntilTime;
+            }
         }
 
         public static void OnSceneLoaded()
         {
             RegisteredSprites.Clear();
+            LocalSprites.Clear();
+            Attached.Clear();
+            Matched.Clear();
             _scanUntilTime = 0f;
         }
 
@@ -368,6 +393,7 @@ namespace BazaarSpineTrigger
                 for (int i = 0; i < staleIds.Count; i++)
                 {
                     RegisteredSprites.Remove(staleIds[i]);
+                    Matched.Remove(staleIds[i]);
                 }
             }
         }
@@ -420,7 +446,7 @@ namespace BazaarSpineTrigger
                 }
             }
             CachedClips.Clear();
-            RegisteredSprites.Clear();
+            OnSceneLoaded();
             lock (PreloadSync)
             {
                 PreloadedPngBytes.Clear();
@@ -475,18 +501,69 @@ namespace BazaarSpineTrigger
             {
                 return;
             }
-            PortraitAnimRule rule;
-            if (!TriggerConfig.TryGetPortraitAnim(skinAssetName, out rule))
+            int id = origSprite.GetInstanceID();
+            LocalSprites[id] = new KeyValuePair<string, Sprite>(skinAssetName, origSprite);
+            Matched.Remove(id);
+            RegisteredSprites.Remove(id);
+            if (TriggerConfig.PortraitAnimRuleCount > 0 && RegisterLegacy(skinAssetName, origSprite))
+            {
+                BeginScan();
+            }
+        }
+
+        public static void RefreshRegistrations()
+        {
+            foreach (AnimatedPortraitDriver driver in Attached)
+            {
+                if (driver != null)
+                {
+                    driver.ReleaseRegistration();
+                }
+            }
+            Attached.Clear();
+            RegisteredSprites.Clear();
+            Matched.Clear();
+            _scanUntilTime = 0f;
+            if (TriggerConfig.PortraitAnimRuleCount == 0)
             {
                 return;
+            }
+            foreach (KeyValuePair<string, Sprite> local in LocalSprites.Values)
+            {
+                if (local.Value != null)
+                {
+                    RegisterLegacy(local.Key, local.Value);
+                }
+            }
+            if (RegisteredSprites.Count > 0)
+            {
+                BeginScan();
+            }
+        }
+
+        private static bool RegisterLegacy(string skinAssetName, Sprite origSprite)
+        {
+            PortraitAnimRule rule;
+            LivePortraitRule live;
+            if (!TriggerConfig.TryGetPortraitAnim(skinAssetName, out rule) ||
+                TriggerConfig.TryGetLivePortrait(skinAssetName, out live))
+            {
+                return false;
             }
             string prefix = TriggerConfig.NormalizeSkinPrefix(skinAssetName);
             AnimatedPortraitClip clip = GetOrLoadClip(prefix, rule, origSprite);
             if (clip == null)
             {
-                return;
+                return false;
             }
             RegisteredSprites[origSprite.GetInstanceID()] = clip;
+            return true;
+        }
+
+        private static void BeginScan()
+        {
+            _attempt = 0;
+            _nextScan = 0f;
             _scanUntilTime = Time.unscaledTime + 10.0f;
             ScanAndAttach();
         }
@@ -684,11 +761,13 @@ namespace BazaarSpineTrigger
 
         public static void ScanAndAttach()
         {
-            if (RegisteredSprites.Count == 0)
+            if (!ShouldScan || TriggerConfig.PortraitAnimRuleCount == 0)
             {
                 return;
             }
 
+            _nextScan = Time.unscaledTime + (_attempt == 0 ? 0.35f : _attempt == 1 ? 0.75f : 1.5f);
+            _attempt++;
             try
             {
                 UnityEngine.Object[] srs = UnityObjectHelper.FindSceneObjects(typeof(SpriteRenderer));
@@ -697,30 +776,37 @@ namespace BazaarSpineTrigger
                     foreach (UnityEngine.Object obj in srs)
                     {
                         SpriteRenderer sr = obj as SpriteRenderer;
-                        if (sr == null || sr.sprite == null || IsOpponentTransform(sr.transform))
+                        Sprite sprite = sr == null ? null : sr.sprite;
+                        if (sprite == null)
                         {
                             continue;
                         }
+                        int spriteId = sprite.GetInstanceID();
                         AnimatedPortraitClip clip;
-                        if (!RegisteredSprites.TryGetValue(sr.sprite.GetInstanceID(), out clip))
+                        if (!RegisteredSprites.TryGetValue(spriteId, out clip) ||
+                            IsOpponentTransform(sr.transform))
                         {
                             continue;
                         }
                         LiveSpinePortraitDriver liveDrv = sr.GetComponent<LiveSpinePortraitDriver>();
                         if (liveDrv != null && liveDrv.IsHealthy)
                         {
+                            Matched.Add(spriteId);
                             continue;
                         }
                         AnimatedPortraitDriver drv = sr.GetComponent<AnimatedPortraitDriver>();
                         if (drv != null && object.ReferenceEquals(drv.Clip, clip))
                         {
+                            Matched.Add(spriteId);
                             continue;
                         }
                         if (drv == null)
                         {
                             drv = sr.gameObject.AddComponent<AnimatedPortraitDriver>();
                         }
-                        drv.ConfigureSpriteRenderer(sr, sr.sprite, clip);
+                        drv.ConfigureSpriteRenderer(sr, sprite, clip);
+                        Attached.Add(drv);
+                        Matched.Add(spriteId);
                         if (Plugin.Log != null)
                         {
                             Plugin.Log.LogInfo(
@@ -739,7 +825,7 @@ namespace BazaarSpineTrigger
                         foreach (UnityEngine.Object obj in imgs)
                         {
                             Component img = obj as Component;
-                            if (img == null || IsOpponentTransform(img.transform))
+                            if (img == null)
                             {
                                 continue;
                             }
@@ -748,14 +834,17 @@ namespace BazaarSpineTrigger
                             {
                                 continue;
                             }
+                            int spriteId = sp.GetInstanceID();
                             AnimatedPortraitClip clip;
-                            if (!RegisteredSprites.TryGetValue(sp.GetInstanceID(), out clip))
+                            if (!RegisteredSprites.TryGetValue(spriteId, out clip) ||
+                                IsOpponentTransform(img.transform))
                             {
                                 continue;
                             }
                             AnimatedPortraitDriver drv = img.GetComponent<AnimatedPortraitDriver>();
                             if (drv != null && object.ReferenceEquals(drv.Clip, clip))
                             {
+                                Matched.Add(spriteId);
                                 continue;
                             }
                             if (drv == null)
@@ -763,6 +852,8 @@ namespace BazaarSpineTrigger
                                 drv = img.gameObject.AddComponent<AnimatedPortraitDriver>();
                             }
                             drv.ConfigureUiImage(img, _uiImageSpriteProp, sp, clip);
+                            Attached.Add(drv);
+                            Matched.Add(spriteId);
                             if (Plugin.Log != null)
                             {
                                 Plugin.Log.LogInfo(
@@ -771,6 +862,10 @@ namespace BazaarSpineTrigger
                             }
                         }
                     }
+                }
+                if (Matched.IsSupersetOf(RegisteredSprites.Keys))
+                {
+                    _scanUntilTime = 0f;
                 }
             }
             catch (Exception ex)
@@ -952,7 +1047,7 @@ namespace BazaarSpineTrigger
         [HarmonyPriority(Priority.Last)]
         private static void Postfix(object __instance, object __result)
         {
-            if (__instance == null || __result == null || TriggerConfig.PortraitAnimRuleCount == 0)
+            if (__instance == null || __result == null)
             {
                 return;
             }
@@ -962,18 +1057,8 @@ namespace BazaarSpineTrigger
             {
                 return;
             }
-            // Skip loading legacy 256px sprite sheet when LiveSpinePortrait handles this skin
-            LivePortraitRule liveRule;
-            if (TriggerConfig.TryGetLivePortrait(skinName, out liveRule))
-            {
-                return;
-            }
-            PortraitAnimRule rule;
-            if (!TriggerConfig.TryGetPortraitAnim(skinName, out rule))
-            {
-                return;
-            }
-
+            // Remember proven local sprites even before a legacy rule exists.
+            // A later config generation can activate them without scanning the scene.
             // GenerateEncounterData returns Task<EncounterAssetDataSO>.
             PropertyInfo isCompletedProp = AccessTools.Property(__result.GetType(), "IsCompleted");
             PropertyInfo resultProp = AccessTools.Property(__result.GetType(), "Result");

@@ -7,6 +7,7 @@ import array
 import bisect
 import json
 import math
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -570,6 +571,15 @@ class SpineSkeletonRuntime:
         # Precompute atlas UVs & parsed vertex structures for all attachments
         self._att_cache: dict[tuple[str, str], dict] = {}
         self._precompute_attachments()
+        # Each (slot, attachment) owns its storage, including non-rendered paths.
+        for info in self._att_cache.values():
+            if info["type"] == "region":
+                count = 4
+            elif info["weighted"]:
+                count = len(info["weights"])
+            else:
+                count = info["vcount"]
+            info["buffers"] = [[0.0] * (2 * count)]
 
         # Constraints sorted by order
         self.ik_data: list[dict] = list(self.payload.get("ik") or [])
@@ -602,9 +612,49 @@ class SpineSkeletonRuntime:
         self._slot_rgba: list[tuple[float, float, float, float]] = [(1.0, 1.0, 1.0, 1.0)] * n_slots
         self._draw_order: list[int] = list(range(n_slots))
         self._deforms: dict[tuple[str, str], list[float]] = {}
-        self._ik_state: list[dict] = []
-        self._tr_state: list[dict] = []
-        self._path_state: list[dict] = []
+        self._ik_state = [
+            {
+                "mix": _num(c.get("mix"), 1.0),
+                "softness": _num(c.get("softness"), 0.0),
+                "bend": 1 if c.get("bendPositive", True) else -1,
+                "compress": bool(c.get("compress", False)),
+                "stretch": bool(c.get("stretch", False)),
+                "uniform": bool(c.get("uniform", False)),
+            }
+            for c in self.ik_data
+        ]
+        self._tr_state = []
+        for c in self.transform_data:
+            mx = _num(c.get("mixX"), 1.0)
+            msx = _num(c.get("mixScaleX"), 1.0)
+            self._tr_state.append(
+                {
+                    "mixRotate": _num(c.get("mixRotate"), 1.0),
+                    "mixX": mx,
+                    "mixY": _num(c.get("mixY"), mx),
+                    "mixScaleX": msx,
+                    "mixScaleY": _num(c.get("mixScaleY"), msx),
+                    "mixShearY": _num(c.get("mixShearY"), 1.0),
+                }
+            )
+        self._path_state = []
+        for c in self.path_data:
+            mx = _num(c.get("mixX"), 1.0)
+            self._path_state.append(
+                {
+                    "position": _num(c.get("position"), 0.0),
+                    "spacing": _num(c.get("spacing"), 0.0),
+                    "mixRotate": _num(c.get("mixRotate"), 1.0),
+                    "mixX": mx,
+                    "mixY": _num(c.get("mixY"), mx),
+                }
+            )
+
+        self._constraint_resets = [
+            (state, state.copy())
+            for group in (self._ik_state, self._tr_state, self._path_state)
+            for state in group
+        ]
 
     def _find_region(self, attachment_name: str, attachment: dict) -> AtlasRegion | None:
         path_name = str(attachment.get("path") or attachment_name).replace("\\", "/")
@@ -674,7 +724,7 @@ class SpineSkeletonRuntime:
                         )
                         atlas_uvs.extend((au, av))
                     weighted = len(verts) > len(raw_uvs)
-                    parsed_weights: list[list[tuple[int, float, float, float]]] | None = None
+                    parsed_weights: list[list[tuple[_BoneState, float, float, float]]] | None = None
                     if weighted:
                         parsed_weights = []
                         cur = 0
@@ -682,13 +732,13 @@ class SpineSkeletonRuntime:
                         while cur < vlen and len(parsed_weights) < vcount:
                             bc = int(verts[cur])
                             cur += 1
-                            entry: list[tuple[int, float, float, float]] = []
+                            entry: list[tuple[_BoneState, float, float, float]] = []
                             for _ in range(bc):
                                 if cur + 3 >= vlen:
                                     break
                                 entry.append(
                                     (
-                                        int(verts[cur]),
+                                        self.bones[int(verts[cur])],
                                         verts[cur + 1],
                                         verts[cur + 2],
                                         verts[cur + 3],
@@ -729,7 +779,7 @@ class SpineSkeletonRuntime:
                                     break
                                 entry.append(
                                     (
-                                        int(verts[cur]),
+                                        self.bones[int(verts[cur])],
                                         verts[cur + 1],
                                         verts[cur + 2],
                                         verts[cur + 3],
@@ -817,6 +867,14 @@ class SpineSkeletonRuntime:
                     if frames:
                         deform_compiled.append(((str(sn), str(an)), frames, _times(frames)))
 
+        # Reserve scratch only for attachments with a deform timeline.
+        for key, _, _ in deform_compiled:
+            info = self._att_cache.get(key)
+            if info and "deform_buffer" not in info:
+                count = (sum(map(len, info["weights"])) if info.get("weighted")
+                         else info.get("vcount", 0))
+                info["deform_buffer"] = [0.0] * (count * 2)
+
         draw_order_frames = anim.get("drawOrder") or []
         draw_order_times = _times(draw_order_frames) if draw_order_frames else []
 
@@ -845,43 +903,8 @@ class SpineSkeletonRuntime:
             self._draw_order[i] = i
         self._deforms.clear()
 
-        self._ik_state = [
-            {
-                "mix": _num(c.get("mix"), 1.0),
-                "softness": _num(c.get("softness"), 0.0),
-                "bend": 1 if c.get("bendPositive", True) else -1,
-                "compress": bool(c.get("compress", False)),
-                "stretch": bool(c.get("stretch", False)),
-                "uniform": bool(c.get("uniform", False)),
-            }
-            for c in self.ik_data
-        ]
-        self._tr_state = []
-        for c in self.transform_data:
-            mx = _num(c.get("mixX"), 1.0)
-            msx = _num(c.get("mixScaleX"), 1.0)
-            self._tr_state.append(
-                {
-                    "mixRotate": _num(c.get("mixRotate"), 1.0),
-                    "mixX": mx,
-                    "mixY": _num(c.get("mixY"), mx),
-                    "mixScaleX": msx,
-                    "mixScaleY": _num(c.get("mixScaleY"), msx),
-                    "mixShearY": _num(c.get("mixShearY"), 1.0),
-                }
-            )
-        self._path_state = []
-        for c in self.path_data:
-            mx = _num(c.get("mixX"), 1.0)
-            self._path_state.append(
-                {
-                    "position": _num(c.get("position"), 0.0),
-                    "spacing": _num(c.get("spacing"), 0.0),
-                    "mixRotate": _num(c.get("mixRotate"), 1.0),
-                    "mixX": mx,
-                    "mixY": _num(c.get("mixY"), mx),
-                }
-            )
+        for state, setup in self._constraint_resets:
+            state.update(setup)
 
     def _apply_animation(self, anim_name: str, time: float, loop: bool = True) -> None:
         compiled = self._anim_cache.get(anim_name)
@@ -1042,40 +1065,36 @@ class SpineSkeletonRuntime:
         self, frames: list[dict], times: list[float], t: float, key: tuple[str, str]
     ) -> list[float]:
         info = self._att_cache.get(key)
-        if not info:
+        if not info or "deform_buffer" not in info:
             return []
-        if info.get("weighted"):
-            # Weighted deform offset length = sum(bone_count * 2)
-            total = sum(len(w) * 2 for w in (info.get("weights") or []))
+        out = info["deform_buffer"]
+        if t <= times[0]:
+            idx = 0
+        elif t >= times[-1]:
+            idx = len(frames) - 1
         else:
-            total = info["vcount"] * 2
-        if total <= 0:
-            return []
-
-        def _expand(frame: dict) -> list[float]:
-            out = [0.0] * total
-            vals = frame.get("vertices")
-            if not vals:
-                return out
-            off = int(frame.get("offset", 0))
-            end = min(total, off + len(vals))
-            for k in range(off, end):
-                out[k] = float(vals[k - off])
+            idx = bisect.bisect_right(times, t) - 1
+        f0 = frames[idx]
+        vals = f0.get("vertices") or ()
+        off = int(f0.get("offset", 0))
+        end = off + len(vals)
+        if t <= times[0] or idx == len(frames) - 1 or f0.get("curve") == "stepped":
+            for i in range(len(out)):
+                out[i] = float(vals[i - off]) if off <= i < end else 0.0
             return out
 
-        if t <= times[0]:
-            return _expand(frames[0])
-        if t >= times[-1]:
-            return _expand(frames[-1])
-        idx = max(0, bisect.bisect_right(times, t) - 1)
-        f0 = frames[idx]
-        v0 = _expand(f0)
-        if f0.get("curve") == "stepped":
-            return v0
-        v1 = _expand(frames[idx + 1])
+        # Interpolate sparse keys directly, including zeros outside either range.
+        f1 = frames[idx + 1]
+        other = f1.get("vertices") or ()
+        start = int(f1.get("offset", 0))
+        stop = start + len(other)
         dt = times[idx + 1] - times[idx]
         pct = 0.0 if dt <= 1e-8 else (t - times[idx]) / dt
-        return [a + (b - a) * pct for a, b in zip(v0, v1)]
+        for i in range(len(out)):
+            a = float(vals[i - off]) if off <= i < end else 0.0
+            b = float(other[i - start]) if start <= i < stop else 0.0
+            out[i] = a + (b - a) * pct
+        return out
 
     # ---- Constraint Solvers ----------------------------------------------
 
@@ -1309,11 +1328,27 @@ class SpineSkeletonRuntime:
         child.rot += r2 * alpha
         self._update_subtree(b_indices[0])
 
+    @staticmethod
+    def _vertex_buffer(info: dict) -> list[float]:
+        # A caller may retain a frame or even just its vertices. On CPython
+        # only the pool and getrefcount itself may own a reusable list.
+        pool = info["buffers"]
+        if sys.implementation.name == "cpython":
+            if sys.getrefcount(pool[0]) == 2:
+                return pool[0]
+            if len(pool) == 2 and sys.getrefcount(pool[1]) == 2:
+                return pool[1]
+        out = [0.0] * len(pool[0])
+        # Double buffering covers the usual frame = evaluate_frame(...) loop.
+        if len(pool) == 1:
+            pool.append(out)
+        return out
+
     def _compute_world_vertices(
         self, info: dict, slot_bone: _BoneState, deform: list[float] | None
     ) -> list[float]:
         """Compute flat [x0, y0, x1, y1, ...] world coordinates for mesh/path/clipping."""
-        bones = self.bones
+        out = self._vertex_buffer(info)
         vcount = info["vcount"]
         if not info["weighted"]:
             raw = info["vertices"]
@@ -1325,7 +1360,6 @@ class SpineSkeletonRuntime:
                 slot_bone.wx,
                 slot_bone.wy,
             )
-            out = [0.0] * (vcount * 2)
             if deform and len(deform) >= vcount * 2:
                 for i in range(0, vcount * 2, 2):
                     vx = raw[i] + deform[i]
@@ -1340,20 +1374,18 @@ class SpineSkeletonRuntime:
                     out[i + 1] = vx * c + vy * d + wy
             return out
 
-        weights = info["weights"] or []
-        out = [0.0] * (len(weights) * 2)
+        weights = info["weights"]
         if deform:
             d_idx = 0
             d_len = len(deform)
             for vi, entries in enumerate(weights):
                 wx_sum = 0.0
                 wy_sum = 0.0
-                for bidx, lx, ly, w in entries:
+                for bn, lx, ly, w in entries:
                     if d_idx + 1 < d_len:
                         lx += deform[d_idx]
                         ly += deform[d_idx + 1]
                     d_idx += 2
-                    bn = bones[bidx]
                     wx_sum += (lx * bn.a + ly * bn.b + bn.wx) * w
                     wy_sum += (lx * bn.c + ly * bn.d + bn.wy) * w
                 out[vi * 2] = wx_sum
@@ -1362,8 +1394,7 @@ class SpineSkeletonRuntime:
             for vi, entries in enumerate(weights):
                 wx_sum = 0.0
                 wy_sum = 0.0
-                for bidx, lx, ly, w in entries:
-                    bn = bones[bidx]
+                for bn, lx, ly, w in entries:
                     wx_sum += (lx * bn.a + ly * bn.b + bn.wx) * w
                     wy_sum += (lx * bn.c + ly * bn.d + bn.wy) * w
                 out[vi * 2] = wx_sum
@@ -1603,11 +1634,12 @@ class SpineSkeletonRuntime:
                                         slot_bone.wx,
                                         slot_bone.wy,
                                     )
-                                    verts = []
-                                    for lx, ly in info["local_pts"]:
+                                    verts = self._vertex_buffer(info)
+                                    for j, (lx, ly) in enumerate(info["local_pts"]):
                                         vx = lx * a_m + ly * b_m + wx
                                         vy = lx * c_m + ly * d_m + wy
-                                        verts.extend((vx, vy))
+                                        verts[2 * j] = vx
+                                        verts[2 * j + 1] = vy
                                 else:
                                     verts = self._compute_world_vertices(
                                         info, slot_bone, self._deforms.get((sname, att_name))

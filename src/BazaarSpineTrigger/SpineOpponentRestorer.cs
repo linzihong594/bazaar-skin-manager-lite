@@ -331,33 +331,140 @@ namespace BazaarSpineTrigger
             }
         }
 
+        // Worker data contains only managed bytes. Never capture Unity objects here.
+        private sealed class OriginalBytes
+        {
+            internal byte[] Png;
+            internal byte[] Atlas;
+            internal byte[] Skel;
+        }
+
+        private static readonly object OriginalSync = new object();
+        private static readonly Dictionary<string, OriginalBytes> PreloadedOriginals =
+            new Dictionary<string, OriginalBytes>(StringComparer.OrdinalIgnoreCase);
+        private static int _preloadGeneration;
+
+        private static string OriginalKey(string folder, out long size)
+        {
+            FileInfo png = new FileInfo(Path.Combine(folder, "orig.png"));
+            FileInfo atlas = new FileInfo(Path.Combine(folder, "orig.atlas"));
+            FileInfo skel = new FileInfo(Path.Combine(folder, "orig.skel"));
+            size = 0;
+            if (!png.Exists || !atlas.Exists || !skel.Exists)
+            {
+                return null;
+            }
+            size = png.Length + atlas.Length + skel.Length;
+            return folder + "|" + png.LastWriteTimeUtc.Ticks + ":" + png.Length +
+                "|" + atlas.LastWriteTimeUtc.Ticks + ":" + atlas.Length +
+                "|" + skel.LastWriteTimeUtc.Ticks + ":" + skel.Length;
+        }
+
+        private static OriginalBytes ReadOriginal(string folder, string key)
+        {
+            OriginalBytes bytes = new OriginalBytes();
+            bytes.Png = File.ReadAllBytes(Path.Combine(folder, "orig.png"));
+            bytes.Atlas = File.ReadAllBytes(Path.Combine(folder, "orig.atlas"));
+            bytes.Skel = File.ReadAllBytes(Path.Combine(folder, "orig.skel"));
+            long size;
+            return OriginalKey(folder, out size) == key &&
+                size == bytes.Png.LongLength + bytes.Atlas.LongLength + bytes.Skel.LongLength
+                ? bytes : null;
+        }
+
+        internal static void PreheatOriginalsAsync()
+        {
+            string root = TriggerConfig.OrigDir;
+            int generation;
+            lock (OriginalSync)
+            {
+                generation = ++_preloadGeneration;
+                PreloadedOriginals.Clear();
+            }
+            if (string.IsNullOrEmpty(root))
+            {
+                return;
+            }
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                long remaining = 64L * 1024 * 1024;
+                try
+                {
+                    foreach (string folder in Directory.EnumerateDirectories(root))
+                    {
+                        try
+                        {
+                            long size;
+                            string key = OriginalKey(folder, out size);
+                            if (key == null || size <= 0 || size > remaining)
+                            {
+                                continue;
+                            }
+                            OriginalBytes bytes = ReadOriginal(folder, key);
+                            lock (OriginalSync)
+                            {
+                                if (generation != _preloadGeneration)
+                                {
+                                    return;
+                                }
+                                if (bytes != null)
+                                {
+                                    PreloadedOriginals[key] = bytes;
+                                    remaining -= size;
+                                    if (PreloadedOriginals.Count >= MaxCachedOriginalAssets)
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
+                    }
+                }
+                catch (Exception)
+                {
+                    // Optional warmup. Missing or inaccessible directories use the normal load path.
+                }
+            });
+        }
+
         private static UnityEngine.Object GetOrCreateOriginalSkeletonDataAsset(
             string prefix,
             string origBaseDir,
             UnityEngine.Object currentDataAsset)
         {
-            UnityEngine.Object cached;
-            if (CachedOriginalAssets.TryGetValue(prefix, out cached))
+            try
             {
-                if (IsCachedAssetAlive(cached))
+                string folder = Path.Combine(origBaseDir, prefix);
+                long size;
+                string key = OriginalKey(folder, out size);
+                if (key == null)
+                {
+                    return null;
+                }
+                UnityEngine.Object cached;
+                if (CachedOriginalAssets.TryGetValue(key, out cached) && IsCachedAssetAlive(cached))
                 {
                     return cached;
                 }
-                CachedOriginalAssets.Remove(prefix);
-            }
-
-            string folder = Path.Combine(origBaseDir, prefix);
-            string skelPath = Path.Combine(folder, "orig.skel");
-            string atlasPath = Path.Combine(folder, "orig.atlas");
-            string pngPath = Path.Combine(folder, "orig.png");
-            string metaPath = Path.Combine(folder, "meta.json");
-            if (!File.Exists(skelPath) || !File.Exists(atlasPath) || !File.Exists(pngPath))
-            {
-                return null;
-            }
-
-            try
-            {
+                OriginalBytes bytes;
+                lock (OriginalSync)
+                {
+                    if (PreloadedOriginals.TryGetValue(key, out bytes))
+                    {
+                        PreloadedOriginals.Remove(key);
+                    }
+                }
+                if (bytes == null)
+                {
+                    bytes = ReadOriginal(folder, key);
+                    if (bytes == null)
+                    {
+                        return null;
+                    }
+                }
+                string metaPath = Path.Combine(folder, "meta.json");
                 float origScale = ReadScaleFromMeta(metaPath, 0.01f);
                 Material sourceMaterial = ExtractPrimaryMaterial(currentDataAsset);
                 if (sourceMaterial == null)
@@ -369,7 +476,7 @@ namespace BazaarSpineTrigger
                     }
                 }
 
-                byte[] pngBytes = File.ReadAllBytes(pngPath);
+                byte[] pngBytes = bytes.Png;
                 Texture2D tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
                 tex.name = prefix;
                 if (!LoadImageIntoTexture(tex, pngBytes, true))
@@ -378,7 +485,11 @@ namespace BazaarSpineTrigger
                     return null;
                 }
 
-                string atlasText = File.ReadAllText(atlasPath);
+                string atlasText;
+                using (StreamReader reader = new StreamReader(new MemoryStream(bytes.Atlas)))
+                {
+                    atlasText = reader.ReadToEnd();
+                }
                 TextAsset atlasTextAsset = new TextAsset(atlasText);
                 atlasTextAsset.name = prefix + ".atlas";
 
@@ -478,7 +589,7 @@ namespace BazaarSpineTrigger
                 }
 
                 object skeletonData;
-                using (MemoryStream ms = new MemoryStream(File.ReadAllBytes(skelPath)))
+                using (MemoryStream ms = new MemoryStream(bytes.Skel))
                 {
                     skeletonData = readStream.Invoke(skeletonBinary, new object[] { ms });
                 }
@@ -557,7 +668,7 @@ namespace BazaarSpineTrigger
                 }
                 KeepAlive(sda);
                 owned.Add(sda);
-                RegisterCachedOriginal(prefix, sda, owned);
+                RegisterCachedOriginal(key, sda, owned);
                 return sda;
             }
             catch (Exception ex)
@@ -689,6 +800,11 @@ namespace BazaarSpineTrigger
                         UnityEngine.Object.Destroy(obj);
                     }
                 }
+            }
+            lock (OriginalSync)
+            {
+                ++_preloadGeneration;
+                PreloadedOriginals.Clear();
             }
             CachedOriginalOwnedObjects.Clear();
             CachedOriginalAssets.Clear();

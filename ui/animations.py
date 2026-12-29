@@ -320,6 +320,7 @@ def window_under_screen_point_belongs_to(
     widget: tk.Misc,
     x_root: int,
     y_root: int,
+    point_top: int | None = None,
 ) -> bool:
     """Return True only when ``widget``'s own top-level window is physically on top under (x_root, y_root).
 
@@ -331,7 +332,8 @@ def window_under_screen_point_belongs_to(
     widget_top = _widget_top_level_hwnd(widget)
     if widget_top <= 0:
         return False
-    point_top = _top_level_hwnd_at_point(x_root, y_root)
+    if point_top is None:
+        point_top = _top_level_hwnd_at_point(x_root, y_root)
     if point_top <= 0:
         return False
     return point_top == widget_top
@@ -380,9 +382,14 @@ def install_foreground_scroll_guard() -> None:
 
 
 class SmoothScrollController:
-    """60fps damped inertia mouse-wheel scrolling for CTkScrollableFrame viewports."""
+    """Lightweight damped inertia mouse-wheel scrolling for CTkScrollableFrame viewports."""
 
-    def __init__(self, root: tk.Misc) -> None:
+    def __init__(self, root: tk.Misc, enabled: bool = True, direct: bool = False) -> None:
+        self.enabled = enabled
+        self.direct = direct
+        self._hit = None
+        self._fallback_heights = {}
+        self._heights = {}
         install_foreground_scroll_guard()
         self._root = root
         self._canvases: list[tk.Canvas] = []
@@ -393,19 +400,23 @@ class SmoothScrollController:
 
     def register(self, scrollable_frame) -> None:
         canvas = getattr(scrollable_frame, "_parent_canvas", None)
-        if canvas is None:
+        if not self.enabled or canvas is None:
             return
         try:
             setattr(scrollable_frame, "_smooth_scroll_managed", True)
         except Exception:
             pass
         if canvas not in self._canvases:
+            self._hit = None
             self._canvases.append(canvas)
         if not self._bound:
             self._root.bind_all("<MouseWheel>", self._on_mouse_wheel, add="+")
             self._bound = True
 
     def stop_all(self) -> None:
+        self._hit = None
+        self._fallback_heights.clear()
+        self._heights.clear()
         self._canvases.clear()
         self._velocity.clear()
         self._target_canvas.clear()
@@ -416,7 +427,25 @@ class SmoothScrollController:
                 pass
             self._tick_job = None
 
-    def _canvas_under_pointer(self, x_root: int, y_root: int) -> tk.Canvas | None:
+    def _canvas_under_pointer(
+        self, x_root: int, y_root: int, point_top: int | None = None
+    ) -> tk.Canvas | None:
+        # Cache Tk hit tests, never the OS window at the pointer. An application
+        # or dialog can cover a stationary cursor between consecutive events.
+        if point_top is None:
+            point_top = _top_level_hwnd_at_point(x_root, y_root)
+        now = time.monotonic()
+        if self._hit:
+            expiry, x, y, hwnd, canvas = self._hit
+            if now < expiry and x == x_root and y == y_root and point_top == hwnd:
+                if canvas is None:
+                    return None
+                try:
+                    if canvas.winfo_exists() and canvas.winfo_ismapped():
+                        return canvas
+                except tk.TclError:
+                    pass
+            self._hit = None
         for canvas in self._canvases:
             try:
                 if not canvas.winfo_exists() or not canvas.winfo_ismapped():
@@ -426,24 +455,57 @@ class SmoothScrollController:
                 rw = canvas.winfo_width()
                 rh = canvas.winfo_height()
                 if rx <= x_root <= rx + rw and ry <= y_root <= ry + rh:
-                    if not window_under_screen_point_belongs_to(canvas, x_root, y_root):
+                    if not window_under_screen_point_belongs_to(canvas, x_root, y_root, point_top):
                         continue
+                    self._hit = (now + 0.025, x_root, y_root, point_top, canvas)
                     return canvas
             except Exception:
                 continue
+        self._hit = (now + 0.025, x_root, y_root, point_top, None)
         return None
 
+    def _content_height(self, canvas):
+        try:
+            region = canvas.cget("scrollregion")
+            coords = region.split() if isinstance(region, str) else region
+            if len(coords) == 4:
+                height = float(coords[3]) - float(coords[1])
+                if math.isfinite(height) and height > 0:
+                    return height
+        except (AttributeError, TypeError, ValueError, KeyError, OverflowError, tk.TclError):
+            pass
+        now = time.monotonic()
+        cid = id(canvas)
+        cached = self._fallback_heights.get(cid)
+        if cached and now < cached[0]:
+            return cached[1]
+        try:
+            box = canvas.bbox("all")
+            height = float(box[3] - box[1]) if box else 800.0
+        except (AttributeError, IndexError, TypeError, ValueError, tk.TclError):
+            height = 800.0
+        if not math.isfinite(height) or height <= 0:
+            height = 800.0
+        self._fallback_heights[cid] = (now + 0.25, height)
+        return height
+
+    @staticmethod
+    def _move(canvas, top, target, height):
+        if round(top * height) != round(target * height):
+            canvas.yview_moveto(target)
+
     def _on_mouse_wheel(self, event):
+        if not self.enabled:
+            return None
         x_root = int(event.x_root)
         y_root = int(event.y_root)
-        canvas = self._canvas_under_pointer(x_root, y_root)
+        point_top = _top_level_hwnd_at_point(x_root, y_root)
+        canvas = self._canvas_under_pointer(x_root, y_root, point_top)
         if canvas is None:
             # If the cursor is physically over another application's window, block any
             # underlying Tk scroll handler in our process from scrolling through.
-            if os.name == "nt":
-                point_top = _top_level_hwnd_at_point(x_root, y_root)
-                if not _hwnd_belongs_to_current_process(point_top):
-                    return "break"
+            if os.name == "nt" and not _hwnd_belongs_to_current_process(point_top):
+                return "break"
             return None
         try:
             top, bottom = canvas.yview()
@@ -459,9 +521,13 @@ class SmoothScrollController:
 
         cid = id(canvas)
         # Convert pixel impulse to fractional scroll velocity
-        bbox = canvas.bbox("all")
-        total_h = max(1.0, float((bbox[3] - bbox[1]) if bbox else 800.0))
+        total_h = self._content_height(canvas)
         impulse = (notches * 36.0) / total_h
+        if self.direct:
+            self._velocity.pop(cid, None)
+            self._move(canvas, top, max(0.0, min(1.0 - (bottom - top), top + impulse)), total_h)
+            return "break"
+        self._heights[cid] = total_h
         prev_v = self._velocity.get(cid, 0.0)
         # Reset immediately when reversing scroll direction for snappy feel
         if prev_v * impulse < 0:
@@ -469,7 +535,7 @@ class SmoothScrollController:
         self._velocity[cid] = max(-0.22, min(0.22, prev_v + impulse))
         self._target_canvas[cid] = canvas
         if self._tick_job is None:
-            self._tick_job = self._root.after(FRAME_MS, self._tick)
+            self._tick_job = self._root.after(32, self._tick)
         return "break"
 
     def _tick(self) -> None:
@@ -499,13 +565,13 @@ class SmoothScrollController:
                     continue
                 max_top = max(0.0, 1.0 - span)
                 new_top = max(0.0, min(max_top, top + vel))
-                canvas.yview_moveto(new_top)
+                self._move(canvas, top, new_top, self._heights[cid])
                 # Hit boundary -> damp immediately
                 if new_top <= 0.0001 or new_top >= max_top - 0.0001:
                     self._velocity.pop(cid, None)
                     continue
-                next_vel = vel * 0.78
-                if abs(next_vel) < 0.00045:
+                next_vel = vel * 0.62
+                if abs(next_vel) < 0.002:
                     self._velocity.pop(cid, None)
                 else:
                     self._velocity[cid] = next_vel
@@ -514,7 +580,7 @@ class SmoothScrollController:
                 self._target_canvas.pop(cid, None)
 
         if self._velocity:
-            self._tick_job = self._root.after(FRAME_MS, self._tick)
+            self._tick_job = self._root.after(32, self._tick)
 
 
 _DEFAULT_SPINNER_FRAMES = 20

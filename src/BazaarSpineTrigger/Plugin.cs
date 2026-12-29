@@ -33,7 +33,6 @@ namespace BazaarSpineTrigger
         private bool _loggedFallbackAudioListener;
         private int _lastAudioListenerCheckFrame = -1;
         private float _nextConfigHotReloadCheck;
-        private float _nextPortraitScanCheck;
         private int _appliedConfigGeneration;
 
         private const float ConfigFallbackPollInterval = 5.0f;
@@ -46,6 +45,7 @@ namespace BazaarSpineTrigger
             TriggerConfig.ReloadIfNeeded(true);
             _appliedConfigGeneration = TriggerConfig.Generation;
             _nextConfigHotReloadCheck = Time.unscaledTime + ConfigFallbackPollInterval;
+            SpineAnimationHelper.PreheatOriginalsAsync();
             AnimatedPortraitHelper.PreheatAsync();
             LiveSpinePortraitHelper.PreheatAsync();
             SceneManager.sceneLoaded += OnSceneLoaded;
@@ -92,12 +92,13 @@ namespace BazaarSpineTrigger
                 _appliedConfigGeneration = currentGen;
                 ScenePlacementHelper.ReapplyAllLive();
                 LiveSpinePortraitHelper.ReapplyAllLive();
+                SpineAnimationHelper.PreheatOriginalsAsync();
                 AnimatedPortraitHelper.PreheatAsync();
+                AnimatedPortraitHelper.RefreshRegistrations();
                 LiveSpinePortraitHelper.PreheatAsync();
             }
-            if (AnimatedPortraitHelper.ShouldScan && Time.unscaledTime >= _nextPortraitScanCheck)
+            if (AnimatedPortraitHelper.ShouldScan)
             {
-                _nextPortraitScanCheck = Time.unscaledTime + 0.35f;
                 AnimatedPortraitHelper.ScanAndAttach();
             }
         }

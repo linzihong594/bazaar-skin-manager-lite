@@ -157,6 +157,8 @@ namespace BazaarSpineTrigger
             ScenePlacementHelper.ApplyToScreenRoot(root, placementName, true);
         }
 
+        private static float _nextOwnershipFallback;
+
         private static bool TryResolveOwnership(object display, out bool isHero)
         {
             isHero = false;
@@ -179,7 +181,13 @@ namespace BazaarSpineTrigger
                 }
             }
 
-            UnityEngine.Object[] all = Resources.FindObjectsOfTypeAll(_heroViewTransitionType);
+            UnityEngine.Object[] all = UnityObjectHelper.FindSceneObjects(_heroViewTransitionType);
+            // Only use the asset-wide fallback when scene enumeration is unavailable.
+            if (all == null && Time.unscaledTime >= _nextOwnershipFallback)
+            {
+                _nextOwnershipFallback = Time.unscaledTime + 2f;
+                all = Resources.FindObjectsOfTypeAll(_heroViewTransitionType);
+            }
             if (all != null)
             {
                 foreach (UnityEngine.Object candidate in all)
