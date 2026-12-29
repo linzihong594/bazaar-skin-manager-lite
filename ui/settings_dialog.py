@@ -125,10 +125,25 @@ except ImportError:
                         if mm_sy > 1e-6 and sc_sy > 1e-6:
                             scene_ratio = sc_sy / mm_sy
                     orig_pos = s_info.get("orig_local_pos")
-                    if isinstance(orig_pos, (list, tuple)) and len(orig_pos) >= 2:
-                        sign_x = float(s_info.get("parent_sign_x", 1.0) or 1.0)
-                        anchor_x += float(orig_pos[0]) * sign_x * px_per_ui * 100.0
-                        anchor_y_bottom += float(orig_pos[1]) * px_per_ui * 100.0
+                    canon_orig = s_info.get("canonical_orig_local_pos")
+                    if (
+                        isinstance(orig_pos, (list, tuple))
+                        and len(orig_pos) >= 2
+                        and isinstance(canon_orig, (list, tuple))
+                        and len(canon_orig) >= 2
+                    ):
+                        psign = -1.0 if float(s_info.get("parent_sign_x", 1.0) or 1.0) < 0.0 else 1.0
+                        canon_psign = (
+                            -1.0
+                            if float(s_info.get("canonical_parent_sign_x", 1.0) or 1.0) < 0.0
+                            else 1.0
+                        )
+                        anchor_x += (
+                            float(orig_pos[0]) * psign - float(canon_orig[0]) * canon_psign
+                        ) * px_per_ui * 100.0
+                        anchor_y_bottom += (
+                            float(orig_pos[1]) - float(canon_orig[1])
+                        ) * px_per_ui * 100.0
 
             if norm_key == "MainMenu":
                 scale_factor = 1.0

@@ -1097,16 +1097,21 @@ def measure_bundle_scene_metrics(
             if placement_idx is None or not placement_name or placement_name in scenes:
                 continue
 
-            # Anchor is the direct child of placement_node (matching ResolveSceneSkeletonTransform in C#)
+            # Anchor is the direct child of placement_node (matching ResolveSceneSkeletonTransform in C#).
+            # Accumulate local position from the skeleton transform up through anchor_tr so
+            # intermediate child offsets (e.g. Vanessa vs other native skins) are preserved faithfully.
             anchor_idx = placement_idx - 1 if placement_idx > 0 else 0
             anchor_tr = chain[anchor_idx]
             anchor_tt = _read_tr_tree(anchor_tr)
-            pos = anchor_tt.get("m_LocalPosition") or {}
-            orig_local_pos = [
-                float(pos.get("x", 0.0)),
-                float(pos.get("y", 0.0)),
-                float(pos.get("z", 0.0)),
-            ]
+            pos_x, pos_y, pos_z = 0.0, 0.0, 0.0
+            for idx in range(0, anchor_idx + 1):
+                tt = _read_tr_tree(chain[idx])
+                sc_t = tt.get("m_LocalScale") or {}
+                lp_t = tt.get("m_LocalPosition") or {}
+                pos_x = pos_x * float(sc_t.get("x", 1.0)) + float(lp_t.get("x", 0.0))
+                pos_y = pos_y * float(sc_t.get("y", 1.0)) + float(lp_t.get("y", 0.0))
+                pos_z = pos_z * float(sc_t.get("z", 1.0)) + float(lp_t.get("z", 0.0))
+            orig_local_pos = [pos_x, pos_y, pos_z]
             sc = anchor_tt.get("m_LocalScale") or {}
             orig_local_scale_y = abs(float(sc.get("y", 1.0)))
 

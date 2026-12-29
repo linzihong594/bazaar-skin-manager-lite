@@ -605,23 +605,29 @@ def compute_scene_projection(
     anchor_x = mount_x + canon_lx * px_per_world
     anchor_y_bottom = mount_y_bottom + canon_ly * px_per_world
 
-    # Overlay measured per-skin OrigLocalPosition delta (and parent_sign_x) from target bundle (R1)
+    # Overlay measured per-skin OrigLocalPosition delta (and parent_sign_x) relative to
+    # canonical Vanessa baseline. NEVER fall back to (0, 0) when canonical_orig_local_pos
+    # is absent, because _CANONICAL_ANCHORS_16_9 already bakes in Vanessa's OrigLocalPosition.
     scene_entry = _extract_scene_entry(bundle_metrics, norm_scene)
     if scene_entry is not None:
         orig_pos = scene_entry.get("orig_local_pos")
-        if isinstance(orig_pos, (list, tuple)) and len(orig_pos) >= 2:
+        canon_orig = scene_entry.get("canonical_orig_local_pos")
+        if (
+            isinstance(orig_pos, (list, tuple))
+            and len(orig_pos) >= 2
+            and isinstance(canon_orig, (list, tuple))
+            and len(canon_orig) >= 2
+        ):
             try:
                 ox = float(orig_pos[0])
                 oy = float(orig_pos[1])
-                canon_orig = scene_entry.get("canonical_orig_local_pos")
-                if isinstance(canon_orig, (list, tuple)) and len(canon_orig) >= 2:
-                    cx0 = float(canon_orig[0])
-                    cy0 = float(canon_orig[1])
-                else:
-                    cx0 = 0.0
-                    cy0 = 0.0
+                cx0 = float(canon_orig[0])
+                cy0 = float(canon_orig[1])
                 psign = -1.0 if float(scene_entry.get("parent_sign_x", 1.0)) < 0.0 else 1.0
-                anchor_x += (ox - cx0) * psign * px_per_world
+                canon_psign = (
+                    -1.0 if float(scene_entry.get("canonical_parent_sign_x", 1.0)) < 0.0 else 1.0
+                )
+                anchor_x += (ox * psign - cx0 * canon_psign) * px_per_world
                 anchor_y_bottom += (oy - cy0) * px_per_world
             except (TypeError, ValueError):
                 pass

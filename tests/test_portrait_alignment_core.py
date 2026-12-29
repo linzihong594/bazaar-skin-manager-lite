@@ -319,10 +319,47 @@ class TestSceneLayoutModel(unittest.TestCase):
 
     def test_bundle_orig_local_pos_and_parent_sign_x_offset(self) -> None:
         base = slm.compute_scene_projection("PvpScreen", aspect="16:9", ui_scale=1.0)
+        px_per_world = base["px_per_ui_unit"] * 100.0
+
+        # 1) Bare orig_local_pos WITHOUT canonical_orig_local_pos MUST NOT double-count anchor offset!
+        bm_bare = {
+            "scenes": {
+                "PvpScreen": {
+                    "orig_local_pos": [0.84, -3.06, 0.0],
+                    "orig_local_scale_y": 0.222,
+                    "child_scale_y_ratio": 1.0,
+                    "parent_sign_x": 1.0,
+                }
+            }
+        }
+        p_bare = slm.compute_scene_projection("PvpScreen", bundle_metrics=bm_bare)
+        self.assertAlmostEqual(p_bare["anchor_x"], base["anchor_x"], places=6)
+        self.assertAlmostEqual(p_bare["anchor_y_bottom"], base["anchor_y_bottom"], places=6)
+
+        # 2) Same orig_local_pos as canonical Vanessa baseline -> exact zero delta
+        bm_same = {
+            "scenes": {
+                "PvpScreen": {
+                    "orig_local_pos": [0.84, -3.06, 0.0],
+                    "canonical_orig_local_pos": [0.84, -3.06, 0.0],
+                    "canonical_parent_sign_x": 1.0,
+                    "orig_local_scale_y": 0.222,
+                    "child_scale_y_ratio": 1.0,
+                    "parent_sign_x": 1.0,
+                }
+            }
+        }
+        p_same = slm.compute_scene_projection("PvpScreen", bundle_metrics=bm_same)
+        self.assertAlmostEqual(p_same["anchor_x"], base["anchor_x"], places=6)
+        self.assertAlmostEqual(p_same["anchor_y_bottom"], base["anchor_y_bottom"], places=6)
+
+        # 3) Explicit canonical baseline -> delta respects both parent_sign_x and canonical_parent_sign_x
         bm_pos = {
             "scenes": {
                 "PvpScreen": {
                     "orig_local_pos": [1.0, -0.5, 0.0],
+                    "canonical_orig_local_pos": [0.0, 0.0, 0.0],
+                    "canonical_parent_sign_x": 1.0,
                     "orig_local_scale_y": 0.222,
                     "child_scale_y_ratio": 1.0,
                     "parent_sign_x": 1.0,
@@ -333,6 +370,8 @@ class TestSceneLayoutModel(unittest.TestCase):
             "scenes": {
                 "PvpScreen": {
                     "orig_local_pos": [1.0, -0.5, 0.0],
+                    "canonical_orig_local_pos": [0.25, 0.5, 0.0],
+                    "canonical_parent_sign_x": 1.0,
                     "orig_local_scale_y": 0.222,
                     "child_scale_y_ratio": 1.0,
                     "parent_sign_x": -1.0,
@@ -341,11 +380,11 @@ class TestSceneLayoutModel(unittest.TestCase):
         }
         p_pos = slm.compute_scene_projection("PvpScreen", bundle_metrics=bm_pos)
         p_neg = slm.compute_scene_projection("PvpScreen", bundle_metrics=bm_neg)
-        px_per_world = base["px_per_ui_unit"] * 100.0
         self.assertAlmostEqual(p_pos["anchor_x"] - base["anchor_x"], px_per_world, places=2)
-        self.assertAlmostEqual(p_neg["anchor_x"] - base["anchor_x"], -px_per_world, places=2)
         self.assertAlmostEqual(p_pos["anchor_y_bottom"] - base["anchor_y_bottom"], -0.5 * px_per_world, places=2)
-        self.assertAlmostEqual(p_neg["anchor_y_bottom"] - base["anchor_y_bottom"], -0.5 * px_per_world, places=2)
+        # ox*psign - cx0*canon_psign = (1.0 * -1.0) - (0.25 * 1.0) = -1.25
+        self.assertAlmostEqual(p_neg["anchor_x"] - base["anchor_x"], -1.25 * px_per_world, places=2)
+        self.assertAlmostEqual(p_neg["anchor_y_bottom"] - base["anchor_y_bottom"], -1.0 * px_per_world, places=2)
 
 
 class TestBundleSceneMetricsAndStaticPreview(unittest.TestCase):
@@ -594,7 +633,7 @@ class TestLiteServiceAlignmentFixes(unittest.TestCase):
             self.assertAlmostEqual(res_exp["standing"]["scale"], 5.0, places=3)
 
             import core.updater as updater_mod
-            self.assertEqual(updater_mod.APP_VERSION, "3.2.3")
+            self.assertEqual(updater_mod.APP_VERSION, "3.2.4")
             self.assertEqual(updater_mod.GITHUB_REPO, "linzihong594/bazaar-skin-manager-lite")
 
     def test_r7b_and_r1_prepare_spine_preview_uses_converted_dir_and_scene_metrics(self) -> None:
@@ -646,7 +685,14 @@ class TestLiteServiceAlignmentFixes(unittest.TestCase):
             "mm_compensation": 1.0,
             "ideal_mm_compensation": 1.0,
             "mm_compensation_ratio": 1.0,
-            "scenes": {},
+            "scenes": {
+                "MainMenu": {
+                    "orig_local_pos": [0.84, -3.06, 0.0],
+                    "orig_local_scale_y": 0.222,
+                    "child_scale_y_ratio": 1.0,
+                    "parent_sign_x": 1.0,
+                }
+            },
         }
         fake_bundle = self.tmp_path / "game" / "skin_van_01a.bundle"
         fake_bundle.parent.mkdir(parents=True, exist_ok=True)
@@ -676,6 +722,14 @@ class TestLiteServiceAlignmentFixes(unittest.TestCase):
             self.assertEqual(captured_dirs[0].resolve(), norm_dir.resolve())
             self.assertIsNotNone(out["live_portrait_rule"])
             self.assertEqual(out["scene_metrics"], fake_metrics)
+            self.assertEqual(
+                out["scene_metrics"]["scenes"]["MainMenu"]["canonical_orig_local_pos"],
+                [0.84, -3.06, 0.0],
+            )
+            mm_proj_base = slm.compute_scene_projection("MainMenu")
+            mm_proj_van = slm.compute_scene_projection("MainMenu", bundle_metrics=out["scene_metrics"])
+            self.assertAlmostEqual(mm_proj_van["anchor_x"], mm_proj_base["anchor_x"], places=6)
+            self.assertAlmostEqual(mm_proj_van["anchor_y_bottom"], mm_proj_base["anchor_y_bottom"], places=6)
 
             # Without game dir, scene_metrics safely falls back to None
             with patch.object(svc, "resolve_game", return_value=None):

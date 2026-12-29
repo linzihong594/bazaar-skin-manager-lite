@@ -2260,6 +2260,45 @@ class LiteSkinService:
                         unity_version=contracts[0].unity_version,
                     )
                     if measured is not None:
+                        # Inject canonical Vanessa baseline OrigLocalPosition so preview computes
+                        # exact relative delta instead of double-counting canonical anchor offsets.
+                        canonical_measured: dict | None = None
+                        canonical_adapter = self.find_default_adapter_for_hero("Vanessa")
+                        if canonical_adapter is not None:
+                            canonical_target = target_for_adapter_id(
+                                canonical_adapter.adapter_id, self._registry
+                            )
+                            if canonical_target is not None:
+                                if (
+                                    canonical_adapter.adapter_id == cand_adapter.adapter_id
+                                    or canonical_target.prefix == spine_target.prefix
+                                ):
+                                    canonical_measured = measured
+                                else:
+                                    c_contracts = _bundle_contracts(canonical_target)
+                                    if c_contracts:
+                                        c_bundle = _bundle_path(game, c_contracts[0])
+                                        if c_bundle.is_file():
+                                            canonical_measured = measure_bundle_scene_metrics(
+                                                c_bundle,
+                                                canonical_target.prefix,
+                                                unity_version=c_contracts[0].unity_version,
+                                            )
+                        if canonical_measured is not None:
+                            canon_scenes = canonical_measured.get("scenes") or {}
+                            for sk, s_entry in (measured.get("scenes") or {}).items():
+                                if not isinstance(s_entry, dict):
+                                    continue
+                                c_entry = canon_scenes.get(sk)
+                                if isinstance(c_entry, dict) and isinstance(
+                                    c_entry.get("orig_local_pos"), (list, tuple)
+                                ):
+                                    s_entry["canonical_orig_local_pos"] = list(
+                                        c_entry["orig_local_pos"]
+                                    )
+                                    s_entry["canonical_parent_sign_x"] = float(
+                                        c_entry.get("parent_sign_x", 1.0)
+                                    )
                         scene_metrics = measured
                         break
         except Exception as exc:
