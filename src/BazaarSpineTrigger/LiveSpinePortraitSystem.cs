@@ -62,12 +62,26 @@ namespace BazaarSpineTrigger
         // Layer 31 is EXCLUDED by URP! Layer 4 (Water) is included in 0x0F37 and 0xFFFFFFFF
         // across all quality presets and unused by tabletop board objects (and stage is at y=-4000).
         private const int RenderTextureSize = 512;
-        private const float TargetFrameInterval = 1f / 30f;
+        private const float TargetFrameInterval = 1f / 24f;
         private const float MaxAccumulatedDelta = 0.25f;
-        private const int OffscreenLayer = 4;
+        // Layer 31 is excluded by all URP game cameras so the offscreen Spine stage
+        // is never drawn by the main camera while SkeletonAnimation.LateUpdate() stays active.
+        private const int OffscreenLayer = 31;
         private const float StageViewSize = 4.0f;
         private const float RefCanvasSize = 1024f;
         private const float LiveDataScale = 0.01f;
+
+        private static readonly Matrix4x4 StageViewMatrix =
+            Matrix4x4.Scale(new Vector3(1f, 1f, -1f)) *
+            Matrix4x4.Translate(new Vector3(0f, 0f, 10f));
+        private static readonly Matrix4x4 StageOrthoProj =
+            Matrix4x4.Ortho(
+                -StageViewSize * 0.5f,
+                StageViewSize * 0.5f,
+                -StageViewSize * 0.5f,
+                StageViewSize * 0.5f,
+                0.1f,
+                40f);
 
         // Calibrated open-top frame geometry matching portrait_frame.py (1024x1024 reference)
         private const float InnerLeft = 62f;
@@ -88,12 +102,10 @@ namespace BazaarSpineTrigger
         private LivePortraitRule _rule;
         private LiveSpinePortraitAsset _asset;
 
-        // Isolated offscreen stage
+        // Isolated offscreen stage (zero Camera / zero URP RenderGraph overhead)
         private GameObject _stageGo;
-        private GameObject _camGo;
-        private Camera _offscreenCam;
+        private CommandBuffer _cmd;
         private RenderTexture _renderTexture;
-        private RenderPipeline.StandardRequest _renderRequest;
         private GameObject _spineGo;
         private SkeletonAnimation _skelAnim;
         private MeshRenderer _spineRenderer;
@@ -130,7 +142,7 @@ namespace BazaarSpineTrigger
             get
             {
                 return _hostSr != null && _skelAnim != null && _skelAnim.valid &&
-                    _offscreenCam != null && _renderTexture != null &&
+                    _cmd != null && _renderTexture != null &&
                     _displayGo != null && _popOutGo != null &&
                     _asset != null && _asset.IsAlive();
             }
@@ -196,13 +208,12 @@ namespace BazaarSpineTrigger
                     side = Math.Max(bw, bh);
                 }
 
-                // 1. Allocate 512x512 transparent RenderTexture (~1.0 MB VRAM, 56% lower fill/VRAM than 768)
-                //    Use RenderTextureDescriptor with 16-bit depth matching Unity 6 URP expectations.
+                // 1. Allocate 512x512 color-only RenderTexture (depth=0, zero URP depth surface)
                 RenderTextureDescriptor rtDesc = new RenderTextureDescriptor(
                     RenderTextureSize,
                     RenderTextureSize,
                     RenderTextureFormat.ARGB32,
-                    16);
+                    0);
                 rtDesc.useMipMap = false;
                 rtDesc.autoGenerateMips = false;
                 rtDesc.msaaSamples = 1;
@@ -213,7 +224,7 @@ namespace BazaarSpineTrigger
                 _renderTexture.filterMode = FilterMode.Bilinear;
                 _renderTexture.Create();
 
-                // 2. Build isolated offscreen stage far outside game world on dedicated layer 4
+                // 2. Build isolated offscreen stage on Layer 31 (excluded by all URP game cameras)
                 int slot = (_nextStageSlot++) % 32;
                 _stageGo = new GameObject("LivePortraitStage_" + prefix);
                 _stageGo.layer = OffscreenLayer;
@@ -221,33 +232,10 @@ namespace BazaarSpineTrigger
                 _stageGo.transform.rotation = Quaternion.identity;
                 _stageGo.transform.localScale = Vector3.one;
 
-                // 3. Orthographic offscreen camera covering exactly [-2, +2] x [-2, +2] (4x4)
-                //    Camera stays disabled and is rendered manually at 30fps in LateUpdate().
-                _camGo = new GameObject("LivePortraitCamera");
-                _camGo.layer = OffscreenLayer;
-                _camGo.transform.SetParent(_stageGo.transform, false);
-                _camGo.transform.localPosition = new Vector3(0f, 0f, -10f);
-                _camGo.transform.localRotation = Quaternion.identity;
-
-                _offscreenCam = _camGo.AddComponent<Camera>();
-                _offscreenCam.orthographic = true;
-                _offscreenCam.orthographicSize = StageViewSize * 0.5f;
-                _offscreenCam.aspect = 1.0f;
-                _offscreenCam.nearClipPlane = 0.1f;
-                _offscreenCam.farClipPlane = 40f;
-                _offscreenCam.clearFlags = CameraClearFlags.SolidColor;
-                _offscreenCam.backgroundColor = new Color(0f, 0f, 0f, 0f);
-                _offscreenCam.cullingMask = 1 << OffscreenLayer;
-                _offscreenCam.depth = -100f;
-                _offscreenCam.allowHDR = false;
-                _offscreenCam.allowMSAA = false;
-                _offscreenCam.depthTextureMode = DepthTextureMode.None;
-                _offscreenCam.useOcclusionCulling = false;
-                _offscreenCam.targetTexture = _renderTexture;
-                _offscreenCam.enabled = false;
-                ConfigureUrpCameraData(_camGo);
-                _renderRequest = new RenderPipeline.StandardRequest();
-                _renderRequest.destination = _renderTexture;
+                // 3. Reusable CommandBuffer draws Spine mesh directly into _renderTexture
+                //    bypassing URP Camera / RenderGraph completely (eliminates depth-only spam).
+                _cmd = new CommandBuffer();
+                _cmd.name = "BazaarSpineTrigger/LivePortrait_" + prefix;
 
                 // 4. Real-time Spine 4.2 SkeletonAnimation on the offscreen stage (no SpriteMask/Stencil)
                 _spineGo = new GameObject("LiveSpineSkeleton");
@@ -355,7 +343,7 @@ namespace BazaarSpineTrigger
                 {
                     Plugin.Log.LogInfo(string.Format(
                         CultureInfo.InvariantCulture,
-                        "Attached LiveSpinePortrait (PlanB RT {0}x{0}) on {1} for {2}: anim={3}, " +
+                        "Attached LiveSpinePortrait (PlanC CmdBuf RT {0}x{0}) on {1} for {2}: anim={3}, " +
                         "hiddenSlots={4}/{5}, side={6:F2} (bounds={7:F2}x{8:F2}), stagePos=({9:F3},{10:F3}), " +
                         "stageScale={11:F4}, sorting=({12},{13}/{14}), skelShader={15}, displayShader={16}",
                         RenderTextureSize,
@@ -510,7 +498,7 @@ namespace BazaarSpineTrigger
 
         private void StepAndRender(float dt)
         {
-            if (_skelAnim == null || !_skelAnim.valid || _offscreenCam == null || _renderTexture == null)
+            if (_skelAnim == null || !_skelAnim.valid || _cmd == null || _renderTexture == null)
             {
                 return;
             }
@@ -524,42 +512,43 @@ namespace BazaarSpineTrigger
             }
             _skelAnim.Update(dt);
             _skelAnim.LateUpdate();
-            ExpandOffscreenMeshBounds();
-            if (_renderRequest != null && RenderPipeline.SupportsRenderRequest(_offscreenCam, _renderRequest))
-            {
-                RenderPipeline.SubmitRenderRequest(_offscreenCam, _renderRequest);
-            }
-            else
-            {
-                _offscreenCam.Render();
-            }
-        }
 
-        private void ExpandOffscreenMeshBounds()
-        {
-            if (_spineGo == null)
-            {
-                return;
-            }
-            if (_spineMeshFilter == null)
+            if (_spineMeshFilter == null && _spineGo != null)
             {
                 _spineMeshFilter = _spineGo.GetComponent<MeshFilter>();
             }
             Mesh mesh = _spineMeshFilter != null ? _spineMeshFilter.sharedMesh : null;
-            if (mesh == null)
+            Matrix4x4 modelMatrix = Matrix4x4.TRS(
+                _spineGo.transform.localPosition,
+                Quaternion.identity,
+                _spineGo.transform.localScale);
+            Matrix4x4 gpuProj = GL.GetGPUProjectionMatrix(StageOrthoProj, true);
+
+            _cmd.Clear();
+            _cmd.SetRenderTarget(_renderTexture);
+            _cmd.SetViewport(new Rect(0f, 0f, RenderTextureSize, RenderTextureSize));
+            _cmd.ClearRenderTarget(false, true, new Color(0f, 0f, 0f, 0f));
+            if (mesh != null && _spineRenderer != null)
             {
-                return;
+                _cmd.SetViewProjectionMatrices(StageViewMatrix, gpuProj);
+                Material[] mats = _spineRenderer.sharedMaterials;
+                int subCount = mesh.subMeshCount;
+                if (mats != null && mats.Length > 0 && subCount > 0)
+                {
+                    for (int i = 0; i < subCount; i++)
+                    {
+                        Material m = i < mats.Length ? mats[i] : mats[mats.Length - 1];
+                        if (m != null)
+                        {
+                            _cmd.DrawMesh(mesh, modelMatrix, m, i, 0);
+                        }
+                    }
+                }
             }
-            Vector3 lp = _spineGo.transform.localPosition;
-            Vector3 ls = _spineGo.transform.localScale;
-            float sx = Math.Abs(ls.x) > 0.0001f ? Math.Abs(ls.x) : 1f;
-            float sy = Math.Abs(ls.y) > 0.0001f ? Math.Abs(ls.y) : 1f;
-            Vector3 stageCenterInSkel = new Vector3(-lp.x / sx, -lp.y / sy, 0f);
-            Vector3 halfExt = new Vector3(StageViewSize / sx, StageViewSize / sy, 2f);
-            Bounds b = mesh.bounds;
-            b.Encapsulate(stageCenterInSkel - halfExt);
-            b.Encapsulate(stageCenterInSkel + halfExt);
-            mesh.bounds = b;
+
+            RenderTexture prevActive = RenderTexture.active;
+            Graphics.ExecuteCommandBuffer(_cmd);
+            RenderTexture.active = prevActive;
         }
 
         private void SyncSorting(bool force)
@@ -602,10 +591,6 @@ namespace BazaarSpineTrigger
                     if (_popOutGo != null)
                     {
                         _popOutGo.SetActive(false);
-                    }
-                    if (_offscreenCam != null && _offscreenCam.enabled)
-                    {
-                        _offscreenCam.enabled = false;
                     }
                     RestoreHostSprite();
                 }
@@ -651,7 +636,7 @@ namespace BazaarSpineTrigger
 
         private void LateUpdate()
         {
-            if (_hostSr == null || _displayGo == null || _popOutGo == null || _skelAnim == null || _offscreenCam == null)
+            if (_hostSr == null || _displayGo == null || _popOutGo == null || _skelAnim == null || _cmd == null)
             {
                 return;
             }
@@ -683,11 +668,6 @@ namespace BazaarSpineTrigger
             if (_pausedBySwap)
             {
                 SetPausedBySwap(false);
-            }
-
-            if (_offscreenCam.enabled)
-            {
-                _offscreenCam.enabled = false;
             }
 
             bool shouldRender = _hostSr.enabled && _hostSr.gameObject.activeInHierarchy;
@@ -775,7 +755,7 @@ namespace BazaarSpineTrigger
                     : -1;
                 Plugin.Log.LogInfo(string.Format(
                     CultureInfo.InvariantCulture,
-                    "LiveSpinePortrait PlanB snapshot {0}: manualFps=30 rtSize={1} rtCreated={2} skelVerts={3} " +
+                    "LiveSpinePortrait PlanC snapshot {0}: cmdBufFps=24 rtSize={1} rtCreated={2} skelVerts={3} " +
                     "dispEn={4} popEn={5} layer=(h:{6},d:{7},off:{8}) sort=(h:{9},d:{10},p:{11}) " +
                     "dispShader={12} paused={13} hostEn={14}",
                     _prefix,
@@ -812,12 +792,17 @@ namespace BazaarSpineTrigger
                 }
                 _skelAnim = null;
             }
-            if (_offscreenCam != null)
+            if (_cmd != null)
             {
-                _offscreenCam.targetTexture = null;
-                _offscreenCam = null;
+                try
+                {
+                    _cmd.Release();
+                }
+                catch
+                {
+                }
+                _cmd = null;
             }
-            _renderRequest = null;
             if (_renderTexture != null)
             {
                 try
@@ -867,7 +852,6 @@ namespace BazaarSpineTrigger
             {
                 UnityEngine.Object.Destroy(_stageGo);
                 _stageGo = null;
-                _camGo = null;
                 _spineGo = null;
             }
             RestoreHostSprite();
@@ -986,159 +970,6 @@ namespace BazaarSpineTrigger
             mesh.RecalculateNormals();
             mesh.bounds = new Bounds(Vector3.zero, new Vector3(side, side, 0.5f));
             return mesh;
-        }
-
-        private static void ConfigureUrpCameraData(GameObject camGo)
-        {
-            try
-            {
-                Type urpCamDataType = AccessTools.TypeByName(
-                    "UnityEngine.Rendering.Universal.UniversalAdditionalCameraData");
-                if (urpCamDataType == null)
-                {
-                    return;
-                }
-                Component data = camGo.GetComponent(urpCamDataType);
-                if (data == null)
-                {
-                    data = camGo.AddComponent(urpCamDataType);
-                }
-                if (data == null)
-                {
-                    return;
-                }
-                SelectMinimalOffscreenRenderer(urpCamDataType, data);
-                SetEnumIntProperty(urpCamDataType, data, "requiresDepthOption", 0);
-                SetEnumIntProperty(urpCamDataType, data, "requiresColorOption", 0);
-                SetBoolProperty(urpCamDataType, data, "stopNaN", false);
-                SetBoolProperty(urpCamDataType, data, "renderPostProcessing", false);
-                SetBoolProperty(urpCamDataType, data, "renderShadows", false);
-                SetBoolProperty(urpCamDataType, data, "requiresDepthTexture", false);
-                SetBoolProperty(urpCamDataType, data, "requiresColorTexture", false);
-                SetBoolProperty(urpCamDataType, data, "allowXRRendering", false);
-            }
-            catch
-            {
-            }
-        }
-
-        private static void SelectMinimalOffscreenRenderer(Type urpCamDataType, object camData)
-        {
-            try
-            {
-                RenderPipelineAsset pipeline = GraphicsSettings.currentRenderPipeline;
-                if (pipeline == null)
-                {
-                    return;
-                }
-                Type urpAssetType = AccessTools.TypeByName(
-                    "UnityEngine.Rendering.Universal.UniversalRenderPipelineAsset");
-                Type urpRendererDataType = AccessTools.TypeByName(
-                    "UnityEngine.Rendering.Universal.UniversalRendererData");
-                if (urpAssetType == null || urpRendererDataType == null ||
-                    !urpAssetType.IsInstanceOfType(pipeline))
-                {
-                    return;
-                }
-
-                PropertyInfo listProp = AccessTools.Property(urpAssetType, "rendererDataList");
-                Array list = listProp != null ? listProp.GetValue(pipeline, null) as Array : null;
-                if (list == null)
-                {
-                    FieldInfo listField = AccessTools.Field(urpAssetType, "m_RendererDataList");
-                    list = listField != null ? listField.GetValue(pipeline) as Array : null;
-                }
-                if (list == null || list.Length == 0)
-                {
-                    return;
-                }
-
-                int mask = 1 << OffscreenLayer;
-                int selected = -1;
-                int minFeatures = int.MaxValue;
-                PropertyInfo opaqueProp = AccessTools.Property(urpRendererDataType, "opaqueLayerMask");
-                PropertyInfo transProp = AccessTools.Property(urpRendererDataType, "transparentLayerMask");
-                PropertyInfo featProp = AccessTools.Property(urpRendererDataType, "rendererFeatures");
-
-                for (int i = 0; i < list.Length; i++)
-                {
-                    object item = list.GetValue(i);
-                    if (item == null || !urpRendererDataType.IsInstanceOfType(item))
-                    {
-                        continue;
-                    }
-                    int opaqueMask = ReadLayerMaskValue(opaqueProp, item);
-                    int transMask = ReadLayerMaskValue(transProp, item);
-                    if ((opaqueMask & transMask & mask) == 0)
-                    {
-                        continue;
-                    }
-                    int featCount = 0;
-                    if (featProp != null)
-                    {
-                        System.Collections.ICollection feats =
-                            featProp.GetValue(item, null) as System.Collections.ICollection;
-                        if (feats != null)
-                        {
-                            featCount = feats.Count;
-                        }
-                    }
-                    if (featCount < minFeatures)
-                    {
-                        minFeatures = featCount;
-                        selected = i;
-                    }
-                }
-
-                if (selected >= 0)
-                {
-                    MethodInfo setRenderer = AccessTools.Method(
-                        urpCamDataType, "SetRenderer", new Type[] { typeof(int) });
-                    if (setRenderer != null)
-                    {
-                        setRenderer.Invoke(camData, new object[] { selected });
-                    }
-                }
-            }
-            catch
-            {
-            }
-        }
-
-        private static int ReadLayerMaskValue(PropertyInfo prop, object target)
-        {
-            if (prop == null || target == null)
-            {
-                return 0;
-            }
-            object val = prop.GetValue(target, null);
-            if (val is LayerMask)
-            {
-                return ((LayerMask)val).value;
-            }
-            if (val is int)
-            {
-                return (int)val;
-            }
-            return 0;
-        }
-
-        private static void SetEnumIntProperty(Type t, object target, string propName, int intVal)
-        {
-            PropertyInfo p = AccessTools.Property(t, propName);
-            if (p != null && p.CanWrite && p.PropertyType.IsEnum)
-            {
-                p.SetValue(target, Enum.ToObject(p.PropertyType, intVal), null);
-            }
-        }
-
-        private static void SetBoolProperty(Type t, object target, string propName, bool val)
-        {
-            PropertyInfo p = AccessTools.Property(t, propName);
-            if (p != null && p.CanWrite && p.PropertyType == typeof(bool))
-            {
-                p.SetValue(target, val, null);
-            }
         }
 
         private static string ResolveAnimationName(SkeletonData data, string requested)

@@ -210,7 +210,7 @@ class TestBindingPresets(unittest.TestCase):
                     places=1,
                 )
                 self.assertTrue(reloaded.state["lite_settings_dirty"])
-                self.assertEqual(upd.APP_VERSION, "3.2.7")
+                self.assertEqual(upd.APP_VERSION, "3.2.8")
 
 
 class TestV326Fixes(unittest.TestCase):
@@ -476,11 +476,13 @@ class TestV326Fixes(unittest.TestCase):
         live_cs = (trig_dir / "LiveSpinePortraitSystem.cs").read_text(encoding="utf-8")
         opp_cs = (trig_dir / "SpineOpponentRestorer.cs").read_text(encoding="utf-8")
 
-        self.assertIn('PluginVersion = "1.8.4"', plugin_cs)
+        self.assertIn('PluginVersion = "1.8.5"', plugin_cs)
         self.assertIn("AudioListenerCheckInterval = 2.0f", plugin_cs)
-        self.assertIn("SubmitRenderRequest", live_cs)
-        self.assertIn("requiresDepthOption", live_cs)
-        self.assertIn("SetRenderer", live_cs)
+        self.assertIn("Graphics.ExecuteCommandBuffer", live_cs)
+        self.assertIn("GetGPUProjectionMatrix", live_cs)
+        self.assertIn("ClearRenderTarget(false, true", live_cs)
+        self.assertIn("PlanC CmdBuf", live_cs)
+        self.assertNotIn("AddComponent<Camera>", live_cs)
         self.assertIn("MaxCachedLiveAssets = 2", live_cs)
         self.assertIn("MaxPreloadedDirs = 4", live_cs)
         self.assertIn("MaxCachedOriginalAssets = 4", opp_cs)
