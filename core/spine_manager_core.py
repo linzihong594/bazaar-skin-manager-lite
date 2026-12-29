@@ -19,6 +19,7 @@ import time
 import uuid
 import zipfile
 import zlib
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
@@ -891,6 +892,23 @@ UNIVERSAL_REFERENCE_HEIGHT = 3500.0
 # the target bundle's MainMenu Transform scale for `target.prefix` and compensate SkeletonData.scale.
 CANONICAL_MAINMENU_TRANSFORM_SCALE = 0.222
 
+BUNDLE_SCENE_NAMES: tuple[str, ...] = (
+    "MainMenu",
+    "PvpScreen",
+    "EndOfDayScreen",
+    "EndOfGameScreen",
+    "CollectionsScreen",
+)
+_BUNDLE_SCENE_METRICS_CACHE: OrderedDict[tuple[str, int, int, str], dict | None] = OrderedDict()
+_BUNDLE_SCENE_METRICS_CACHE_MAX = 64
+_BUNDLE_SCENE_METRICS_LOCK = threading.RLock()
+
+
+def clear_bundle_scene_metrics_cache() -> None:
+    """Clear the bounded in-memory cache used by measure_bundle_scene_metrics()."""
+    with _BUNDLE_SCENE_METRICS_LOCK:
+        _BUNDLE_SCENE_METRICS_CACHE.clear()
+
 
 def _build_bundle_scene_graph(
     environment,
@@ -997,6 +1015,167 @@ def _measure_mainmenu_transform_scale(
     except Exception as exc:
         LOGGER.warning("measure_mainmenu_scale_failed err=%s", exc)
     return None
+
+
+def measure_bundle_scene_metrics(
+    bundle_path: Path,
+    prefix: str,
+    *,
+    unity_version: str = UNITY_VERSION,
+) -> dict | None:
+    """Read-only extraction of per-scene Transform metrics and MainMenu scale compensation.
+
+    Reuses ``_build_bundle_scene_graph`` and ``_find_matching_skeleton_transforms`` to
+    inspect all 5 scenes (``MainMenu``, ``PvpScreen``, ``EndOfDayScreen``,
+    ``EndOfGameScreen``, ``CollectionsScreen``). Results are cached by
+    ``(bundle_path, mtime_ns, size, prefix)`` to avoid re-parsing large bundles.
+    """
+    path = Path(bundle_path)
+    try:
+        resolved = path.resolve()
+        st = resolved.stat()
+        cache_key = (str(resolved).casefold(), int(st.st_mtime_ns), int(st.st_size), str(prefix or ""))
+    except OSError:
+        return None
+
+    with _BUNDLE_SCENE_METRICS_LOCK:
+        if cache_key in _BUNDLE_SCENE_METRICS_CACHE:
+            _BUNDLE_SCENE_METRICS_CACHE.move_to_end(cache_key)
+            cached = _BUNDLE_SCENE_METRICS_CACHE[cache_key]
+            return deepcopy(cached) if cached is not None else None
+
+    result: dict | None = None
+    try:
+        UnityPy = _unitypy(unity_version)
+        environment = UnityPy.load(resolved.read_bytes())
+        actual_prefix = _resolve_prefix_in_environment(environment, str(prefix or ""))
+        skeleton_data_item, _ = _named(
+            environment, "MonoBehaviour", actual_prefix + "_SkeletonData"
+        )
+        scene_graph = _build_bundle_scene_graph(environment)
+        by_pid, _go_objs, go_trees, tr_to_go, tr_parent, _tr_children, tr_scale_y = scene_graph
+        skel_trs = _find_matching_skeleton_transforms(
+            by_pid, go_trees, tr_to_go, skeleton_data_item.path_id
+        )
+
+        tr_tree_cache: dict[int, dict] = {}
+
+        def _read_tr_tree(tr_pid: int) -> dict:
+            tt = tr_tree_cache.get(tr_pid)
+            if tt is not None:
+                return tt
+            obj = by_pid.get(tr_pid)
+            if obj is None:
+                tr_tree_cache[tr_pid] = {}
+                return {}
+            try:
+                tt = obj.read_typetree() or {}
+            except Exception:
+                tt = {}
+            tr_tree_cache[tr_pid] = tt
+            return tt
+
+        scene_name_set = set(BUNDLE_SCENE_NAMES)
+        scenes: dict[str, dict] = {}
+        for tr_pid in skel_trs:
+            chain: list[int] = []
+            cur = tr_pid
+            hops = 0
+            placement_idx: int | None = None
+            placement_name = ""
+            while cur and cur in tr_to_go and hops < 32:
+                hops += 1
+                gpid = tr_to_go[cur]
+                name = str((go_trees.get(gpid) or {}).get("m_Name") or "")
+                if name in scene_name_set:
+                    placement_idx = len(chain)
+                    placement_name = name
+                    chain.append(cur)
+                    break
+                chain.append(cur)
+                cur = tr_parent.get(cur, 0)
+            if placement_idx is None or not placement_name or placement_name in scenes:
+                continue
+
+            # Anchor is the direct child of placement_node (matching ResolveSceneSkeletonTransform in C#)
+            anchor_idx = placement_idx - 1 if placement_idx > 0 else 0
+            anchor_tr = chain[anchor_idx]
+            anchor_tt = _read_tr_tree(anchor_tr)
+            pos = anchor_tt.get("m_LocalPosition") or {}
+            orig_local_pos = [
+                float(pos.get("x", 0.0)),
+                float(pos.get("y", 0.0)),
+                float(pos.get("z", 0.0)),
+            ]
+            sc = anchor_tt.get("m_LocalScale") or {}
+            orig_local_scale_y = abs(float(sc.get("y", 1.0)))
+
+            # Intermediate child scale ratio between anchor_tr and skeleton tr_pid
+            child_scale_y_ratio = 1.0
+            for idx in range(0, anchor_idx):
+                sy = tr_scale_y.get(chain[idx], 1.0)
+                if sy > 0.0001:
+                    child_scale_y_ratio *= sy
+
+            # Accumulated ancestor X sign from anchor_tr's parent upward
+            parent_sign_x = 1.0
+            pcur = tr_parent.get(anchor_tr, 0)
+            phops = 0
+            while pcur and pcur in tr_to_go and phops < 32:
+                phops += 1
+                ptt = _read_tr_tree(pcur)
+                psc = ptt.get("m_LocalScale") or {}
+                if float(psc.get("x", 1.0)) < 0.0:
+                    parent_sign_x = -parent_sign_x
+                pcur = tr_parent.get(pcur, 0)
+
+            scenes[placement_name] = {
+                "orig_local_pos": orig_local_pos,
+                "orig_local_scale_y": orig_local_scale_y,
+                "child_scale_y_ratio": child_scale_y_ratio,
+                "effective_scale_y": orig_local_scale_y * child_scale_y_ratio,
+                "parent_sign_x": parent_sign_x,
+            }
+
+        bundle_mm_scale = _measure_mainmenu_transform_scale(
+            environment,
+            skeleton_data_item.path_id,
+            scene_graph=scene_graph,
+            skel_trs=skel_trs,
+        )
+        if bundle_mm_scale is not None and bundle_mm_scale > 0.01:
+            ideal_mm_compensation = CANONICAL_MAINMENU_TRANSFORM_SCALE / bundle_mm_scale
+            mm_compensation = max(0.4, min(2.5, ideal_mm_compensation))
+            mm_compensation_ratio = mm_compensation / ideal_mm_compensation
+        else:
+            bundle_mm_scale = None
+            ideal_mm_compensation = 1.0
+            mm_compensation = 1.0
+            mm_compensation_ratio = 1.0
+
+        result = {
+            "prefix": actual_prefix,
+            "bundle_mm_scale": bundle_mm_scale,
+            "mm_compensation": mm_compensation,
+            "ideal_mm_compensation": ideal_mm_compensation,
+            "mm_compensation_ratio": mm_compensation_ratio,
+            "scenes": scenes,
+        }
+    except Exception as exc:
+        LOGGER.debug(
+            "measure_bundle_scene_metrics_failed bundle=%s prefix=%s err=%s",
+            resolved.name,
+            prefix,
+            exc,
+        )
+        result = None
+
+    with _BUNDLE_SCENE_METRICS_LOCK:
+        _BUNDLE_SCENE_METRICS_CACHE[cache_key] = deepcopy(result) if result is not None else None
+        _BUNDLE_SCENE_METRICS_CACHE.move_to_end(cache_key)
+        while len(_BUNDLE_SCENE_METRICS_CACHE) > _BUNDLE_SCENE_METRICS_CACHE_MAX:
+            _BUNDLE_SCENE_METRICS_CACHE.popitem(last=False)
+    return result
 
 
 def _disable_native_skin_vfx(

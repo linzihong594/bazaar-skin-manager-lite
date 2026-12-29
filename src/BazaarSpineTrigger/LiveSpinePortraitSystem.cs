@@ -74,6 +74,10 @@ namespace BazaarSpineTrigger
         private const float InnerRight = 962f;
         private const float InnerBottomFromTop = 938f;
         private const float BottomCornerRadius = 18f;
+        // Horizontal split V coordinate separating the lower body inside the gold frame
+        // from the upper pop-out crown rendered above the gold arch rim (matches PortraitArchGeometry.CrownSplitV).
+        private const float CrownSplitV = 23f / 32f;
+        private const int PopOutSortingOrderOffset = 2;
 
         private static int _nextStageSlot;
 
@@ -94,11 +98,14 @@ namespace BazaarSpineTrigger
         private MeshRenderer _spineRenderer;
         private MeshFilter _spineMeshFilter;
 
-        // On-board display quad (open-top rounded-bottom geometry)
+        // On-board display meshes: lower body inside frame + upper pop-out crown above frame
         private GameObject _displayGo;
         private Mesh _displayMesh;
+        private GameObject _popOutGo;
+        private Mesh _popOutMesh;
         private Material _displayMat;
         private MeshRenderer _displayRenderer;
+        private MeshRenderer _popOutRenderer;
 
         private int[] _hiddenSlotIndices;
         private string _resolvedAnimName;
@@ -123,7 +130,8 @@ namespace BazaarSpineTrigger
             {
                 return _hostSr != null && _skelAnim != null && _skelAnim.valid &&
                     _offscreenCam != null && _renderTexture != null &&
-                    _displayGo != null && _asset != null && _asset.IsAlive();
+                    _displayGo != null && _popOutGo != null &&
+                    _asset != null && _asset.IsAlive();
             }
         }
 
@@ -178,6 +186,14 @@ namespace BazaarSpineTrigger
                 Bounds sb = origSprite.bounds;
                 float bw = Math.Max(0.01f, sb.size.x);
                 float bh = Math.Max(0.01f, sb.size.y);
+                float ppu = origSprite.pixelsPerUnit;
+                float side = (ppu > 0.01f && origSprite.rect.width > 0f && origSprite.rect.height > 0f)
+                    ? (Math.Max(origSprite.rect.width, origSprite.rect.height) / ppu)
+                    : Math.Max(bw, bh);
+                if (float.IsNaN(side) || float.IsInfinity(side) || side <= 0.01f)
+                {
+                    side = Math.Max(bw, bh);
+                }
 
                 // 1. Allocate 512x512 transparent RenderTexture (~1.0 MB VRAM, 56% lower fill/VRAM than 768)
                 _renderTexture = new RenderTexture(
@@ -273,20 +289,26 @@ namespace BazaarSpineTrigger
                 _wasRendering = true;
                 StepAndRender(0f);
 
-                // 5. Build geometric open-top rounded-bottom display mesh on host PortraitSprite
-                _displayMesh = BuildOpenTopQuadMesh(bw, bh);
+                // 5. Build dual-layer square-canvas display meshes on host PortraitSprite:
+                //    - Lower body (LivePortraitDisplay, hostSr.sortingOrder): rounded-bottom body inside gold frame
+                //    - Upper crown (LivePortraitPopOut, hostSr.sortingOrder + 2): open-top crown above gold arch
+                _displayMesh = BuildOpenBodyMesh(side);
+                _popOutMesh = BuildPopOutCrownMesh(side);
                 _displayMat = LiveSpinePortraitHelper.CreateDisplayMaterial(hostSr, _renderTexture, prefix);
-                if (_displayMesh == null || _displayMat == null)
+                if (_displayMesh == null || _popOutMesh == null || _displayMat == null)
                 {
                     CleanupAllAndRestoreHost();
                     return false;
                 }
 
+                // Slight -Z offset prevents coplanar Z-fighting with PortraitSprite / backgroundRenderer;
+                // centered at (0, 0) to stay 1:1 aligned with the 1024x1024 square preview reference frame.
+                Vector3 centeredLocalPos = new Vector3(0f, 0f, -0.002f);
+
                 _displayGo = new GameObject("LivePortraitDisplay");
                 _displayGo.layer = hostSr.gameObject.layer;
                 _displayGo.transform.SetParent(hostSr.transform, false);
-                // Slight -Z offset prevents coplanar Z-fighting with PortraitSprite / backgroundRenderer
-                _displayGo.transform.localPosition = new Vector3(sb.center.x, sb.center.y, -0.002f);
+                _displayGo.transform.localPosition = centeredLocalPos;
                 _displayGo.transform.localRotation = Quaternion.identity;
                 _displayGo.transform.localScale = Vector3.one;
 
@@ -299,6 +321,22 @@ namespace BazaarSpineTrigger
                 _displayRenderer.lightProbeUsage = LightProbeUsage.Off;
                 _displayRenderer.reflectionProbeUsage = ReflectionProbeUsage.Off;
 
+                _popOutGo = new GameObject("LivePortraitPopOut");
+                _popOutGo.layer = hostSr.gameObject.layer;
+                _popOutGo.transform.SetParent(hostSr.transform, false);
+                _popOutGo.transform.localPosition = centeredLocalPos;
+                _popOutGo.transform.localRotation = Quaternion.identity;
+                _popOutGo.transform.localScale = Vector3.one;
+
+                MeshFilter popMf = _popOutGo.AddComponent<MeshFilter>();
+                popMf.sharedMesh = _popOutMesh;
+                _popOutRenderer = _popOutGo.AddComponent<MeshRenderer>();
+                _popOutRenderer.sharedMaterial = _displayMat;
+                _popOutRenderer.shadowCastingMode = ShadowCastingMode.Off;
+                _popOutRenderer.receiveShadows = false;
+                _popOutRenderer.lightProbeUsage = LightProbeUsage.Off;
+                _popOutRenderer.reflectionProbeUsage = ReflectionProbeUsage.Off;
+
                 SyncSorting(true);
                 HideHostSprite();
 
@@ -310,14 +348,15 @@ namespace BazaarSpineTrigger
                     Plugin.Log.LogInfo(string.Format(
                         CultureInfo.InvariantCulture,
                         "Attached LiveSpinePortrait (PlanB RT {0}x{0}) on {1} for {2}: anim={3}, " +
-                        "hiddenSlots={4}/{5}, bounds=({6:F2}x{7:F2}), stagePos=({8:F3},{9:F3}), " +
-                        "stageScale={10:F4}, sorting=({11},{12}), skelShader={13}, displayShader={14}",
+                        "hiddenSlots={4}/{5}, side={6:F2} (bounds={7:F2}x{8:F2}), stagePos=({9:F3},{10:F3}), " +
+                        "stageScale={11:F4}, sorting=({12},{13}/{14}), skelShader={15}, displayShader={16}",
                         RenderTextureSize,
                         hostSr.gameObject.name,
                         prefix,
                         _resolvedAnimName ?? "<none>",
                         _hiddenSlotIndices != null ? _hiddenSlotIndices.Length : 0,
                         _skelAnim.Skeleton.Slots.Count,
+                        side,
                         bw,
                         bh,
                         _spineGo.transform.localPosition.x,
@@ -325,6 +364,7 @@ namespace BazaarSpineTrigger
                         _spineGo.transform.localScale.x,
                         hostSr.sortingLayerID,
                         hostSr.sortingOrder,
+                        _popOutRenderer != null ? _popOutRenderer.sortingOrder : hostSr.sortingOrder,
                         asset.PrimaryShader != null ? asset.PrimaryShader.name : "<null>",
                         _displayMat.shader != null ? _displayMat.shader.name : "<null>"));
                 }
@@ -524,6 +564,52 @@ namespace BazaarSpineTrigger
 
             _displayRenderer.sortingLayerID = layerId;
             _displayRenderer.sortingOrder = order;
+            if (_popOutRenderer != null)
+            {
+                _popOutRenderer.sortingLayerID = layerId;
+                _popOutRenderer.sortingOrder = Math.Min(32767, order + PopOutSortingOrderOffset);
+            }
+        }
+
+        private void SetPausedBySwap(bool paused)
+        {
+            if (paused)
+            {
+                if (!_pausedBySwap)
+                {
+                    _pausedBySwap = true;
+                    _wasRendering = false;
+                    _renderAccumDt = 0f;
+                    if (_displayGo != null)
+                    {
+                        _displayGo.SetActive(false);
+                    }
+                    if (_popOutGo != null)
+                    {
+                        _popOutGo.SetActive(false);
+                    }
+                    if (_offscreenCam != null && _offscreenCam.enabled)
+                    {
+                        _offscreenCam.enabled = false;
+                    }
+                    RestoreHostSprite();
+                }
+            }
+            else if (_pausedBySwap)
+            {
+                _pausedBySwap = false;
+                if (_displayGo != null)
+                {
+                    _displayGo.SetActive(true);
+                }
+                if (_popOutGo != null)
+                {
+                    _popOutGo.SetActive(true);
+                }
+                HideHostSprite();
+                _forceRenderNextFrame = true;
+                _renderAccumDt = 0f;
+            }
         }
 
         private void HideHostSprite()
@@ -550,7 +636,7 @@ namespace BazaarSpineTrigger
 
         private void LateUpdate()
         {
-            if (_hostSr == null || _displayGo == null || _skelAnim == null || _offscreenCam == null)
+            if (_hostSr == null || _displayGo == null || _popOutGo == null || _skelAnim == null || _offscreenCam == null)
             {
                 return;
             }
@@ -566,33 +652,22 @@ namespace BazaarSpineTrigger
             {
                 _displayGo.layer = hostLayer;
             }
+            if (_popOutGo.layer != hostLayer)
+            {
+                _popOutGo.layer = hostLayer;
+            }
 
             // Respect temporary in-combat portrait swaps (e.g. PortraitSwapSystem)
             Sprite current = _hostSr.sprite;
             bool swappedAway = current != null && !object.ReferenceEquals(current, _origSprite);
             if (swappedAway)
             {
-                if (!_pausedBySwap)
-                {
-                    _pausedBySwap = true;
-                    _wasRendering = false;
-                    _renderAccumDt = 0f;
-                    _displayGo.SetActive(false);
-                    if (_offscreenCam.enabled)
-                    {
-                        _offscreenCam.enabled = false;
-                    }
-                    RestoreHostSprite();
-                }
+                SetPausedBySwap(true);
                 return;
             }
             if (_pausedBySwap)
             {
-                _pausedBySwap = false;
-                _displayGo.SetActive(true);
-                HideHostSprite();
-                _forceRenderNextFrame = true;
-                _renderAccumDt = 0f;
+                SetPausedBySwap(false);
             }
 
             if (_offscreenCam.enabled)
@@ -604,6 +679,10 @@ namespace BazaarSpineTrigger
             if (_displayRenderer != null && _displayRenderer.enabled != shouldRender)
             {
                 _displayRenderer.enabled = shouldRender;
+            }
+            if (_popOutRenderer != null && _popOutRenderer.enabled != shouldRender)
+            {
+                _popOutRenderer.enabled = shouldRender;
             }
 
             if (shouldRender)
@@ -647,12 +726,18 @@ namespace BazaarSpineTrigger
             SyncSorting(false);
             HideHostSprite();
 
-            // Prevent unexpected horizontal mirroring on display quad
+            // Prevent unexpected horizontal mirroring on display quads
             if (_displayGo.transform.lossyScale.x < 0f)
             {
                 Vector3 ls = _displayGo.transform.localScale;
                 ls.x = -ls.x;
                 _displayGo.transform.localScale = ls;
+            }
+            if (_popOutGo.transform.lossyScale.x < 0f)
+            {
+                Vector3 ls = _popOutGo.transform.localScale;
+                ls.x = -ls.x;
+                _popOutGo.transform.localScale = ls;
             }
 
             if (!_diagLogged && _diagLogAt > 0f && Time.unscaledTime >= _diagLogAt)
@@ -676,18 +761,20 @@ namespace BazaarSpineTrigger
                 Plugin.Log.LogInfo(string.Format(
                     CultureInfo.InvariantCulture,
                     "LiveSpinePortrait PlanB snapshot {0}: manualFps=30 rtSize={1} rtCreated={2} skelVerts={3} " +
-                    "dispEn={4} layer=(h:{5},d:{6},off:{7}) sort=(h:{8},d:{9}) " +
-                    "dispShader={10} paused={11} hostEn={12}",
+                    "dispEn={4} popEn={5} layer=(h:{6},d:{7},off:{8}) sort=(h:{9},d:{10},p:{11}) " +
+                    "dispShader={12} paused={13} hostEn={14}",
                     _prefix,
                     RenderTextureSize,
                     _renderTexture != null && _renderTexture.IsCreated(),
                     skelVerts,
                     _displayRenderer != null && _displayRenderer.enabled,
+                    _popOutRenderer != null && _popOutRenderer.enabled,
                     _hostSr.gameObject.layer,
                     _displayGo.layer,
                     OffscreenLayer,
                     _hostSr.sortingOrder,
                     _displayRenderer != null ? _displayRenderer.sortingOrder : -999,
+                    _popOutRenderer != null ? _popOutRenderer.sortingOrder : -999,
                     (_displayMat != null && _displayMat.shader != null) ? _displayMat.shader.name : "<null>",
                     _pausedBySwap,
                     _hostSr.enabled));
@@ -730,6 +817,7 @@ namespace BazaarSpineTrigger
             _spineRenderer = null;
             _spineMeshFilter = null;
             _displayRenderer = null;
+            _popOutRenderer = null;
             _wasRendering = false;
             _forceRenderNextFrame = false;
             _renderAccumDt = 0f;
@@ -743,6 +831,16 @@ namespace BazaarSpineTrigger
             {
                 UnityEngine.Object.Destroy(_displayMesh);
                 _displayMesh = null;
+            }
+            if (_popOutGo != null)
+            {
+                UnityEngine.Object.Destroy(_popOutGo);
+                _popOutGo = null;
+            }
+            if (_popOutMesh != null)
+            {
+                UnityEngine.Object.Destroy(_popOutMesh);
+                _popOutMesh = null;
             }
             if (_displayMat != null)
             {
@@ -759,22 +857,22 @@ namespace BazaarSpineTrigger
             RestoreHostSprite();
         }
 
-        private static Mesh BuildOpenTopQuadMesh(float bw, float bh)
+        private static Mesh BuildOpenBodyMesh(float side)
         {
-            // Convex polygon matching portrait_frame.py build_open_top_portrait_mask:
-            // left=62/1024, right=962/1024, bottom_from_top=938/1024, top=0, r_bot=18/1024.
+            // Lower rounded-rectangle body inside the gold frame matching PortraitArchGeometry.BuildOpenBody:
+            // u in [62/1024, 962/1024], v in [86/1024, CrownSplitV], r_bot=18/1024.
             float leftU = InnerLeft / RefCanvasSize;
             float rightU = InnerRight / RefCanvasSize;
             float botV = (RefCanvasSize - InnerBottomFromTop) / RefCanvasSize;
-            float topV = 1.0f;
+            float splitV = CrownSplitV;
             float rU = BottomCornerRadius / RefCanvasSize;
             float rV = BottomCornerRadius / RefCanvasSize;
 
             List<Vector2> rimUv = new List<Vector2>(38);
             // Clockwise perimeter in UV space (so triangles face -Z toward camera):
-            // 1. Top-left -> Top-right
-            rimUv.Add(new Vector2(leftU, topV));
-            rimUv.Add(new Vector2(rightU, topV));
+            // 1. Split line left -> right
+            rimUv.Add(new Vector2(leftU, splitV));
+            rimUv.Add(new Vector2(rightU, splitV));
             // 2. Bottom-right rounded corner (angle 0 -> -pi/2)
             const int arcSegs = 12;
             float brCx = rightU - rU;
@@ -802,15 +900,17 @@ namespace BazaarSpineTrigger
             Vector2[] uvs = new Vector2[nRim + 1];
             Color[] colors = new Color[nRim + 1];
 
-            // Vertex 0: center fan hub
-            verts[0] = Vector3.zero;
-            uvs[0] = new Vector2(0.5f, 0.5f);
+            // Vertex 0: center fan hub inside body
+            float hubU = 0.5f;
+            float hubV = (botV + splitV) * 0.5f;
+            verts[0] = new Vector3((hubU - 0.5f) * side, (hubV - 0.5f) * side, 0f);
+            uvs[0] = new Vector2(hubU, hubV);
             colors[0] = Color.white;
 
             for (int i = 0; i < nRim; i++)
             {
                 Vector2 uv = rimUv[i];
-                verts[i + 1] = new Vector3((uv.x - 0.5f) * bw, (uv.y - 0.5f) * bh, 0f);
+                verts[i + 1] = new Vector3((uv.x - 0.5f) * side, (uv.y - 0.5f) * side, 0f);
                 uvs[i + 1] = uv;
                 colors[i + 1] = Color.white;
             }
@@ -825,13 +925,50 @@ namespace BazaarSpineTrigger
             }
 
             Mesh mesh = new Mesh();
-            mesh.name = "BazaarSpineTrigger/open_top_quad_mesh";
+            mesh.name = "BazaarSpineTrigger/open_body_mesh";
             mesh.vertices = verts;
             mesh.uv = uvs;
             mesh.colors = colors;
             mesh.triangles = tris;
             mesh.RecalculateNormals();
-            mesh.bounds = new Bounds(Vector3.zero, new Vector3(bw, bh, 0.5f));
+            mesh.bounds = new Bounds(Vector3.zero, new Vector3(side, side, 0.5f));
+            return mesh;
+        }
+
+        private static Mesh BuildPopOutCrownMesh(float side)
+        {
+            // Upper pop-out crown quad matching PortraitArchGeometry.BuildOpenCrown:
+            // u in [62/1024, 962/1024], v in [CrownSplitV, 1.0], joining BuildOpenBodyMesh seamlessly.
+            float leftU = InnerLeft / RefCanvasSize;
+            float rightU = InnerRight / RefCanvasSize;
+            float splitV = CrownSplitV;
+            float topV = 1.0f;
+
+            Vector2[] uvs = new Vector2[]
+            {
+                new Vector2(leftU, splitV),
+                new Vector2(leftU, topV),
+                new Vector2(rightU, topV),
+                new Vector2(rightU, splitV)
+            };
+            Vector3[] verts = new Vector3[4];
+            Color[] colors = new Color[4];
+            for (int i = 0; i < 4; i++)
+            {
+                verts[i] = new Vector3((uvs[i].x - 0.5f) * side, (uvs[i].y - 0.5f) * side, 0f);
+                colors[i] = Color.white;
+            }
+            // Clockwise winding in XY so triangles face -Z toward camera
+            int[] tris = new int[] { 0, 1, 2, 0, 2, 3 };
+
+            Mesh mesh = new Mesh();
+            mesh.name = "BazaarSpineTrigger/popout_crown_mesh";
+            mesh.vertices = verts;
+            mesh.uv = uvs;
+            mesh.colors = colors;
+            mesh.triangles = tris;
+            mesh.RecalculateNormals();
+            mesh.bounds = new Bounds(Vector3.zero, new Vector3(side, side, 0.5f));
             return mesh;
         }
 

@@ -514,7 +514,12 @@ class LiteSkinService:
 
     @property
     def live_portrait_enabled(self) -> bool:
-        return True
+        return bool(self._settings.get("live_portrait_enabled", True))
+
+    def set_live_portrait_enabled(self, enabled: bool) -> bool:
+        self._settings["live_portrait_enabled"] = bool(enabled)
+        self.save_settings()
+        return self.sync_live_trigger_config()
 
     @property
     def game_dir_override(self) -> Path | None:
@@ -1990,11 +1995,12 @@ class LiteSkinService:
 
         transforms = dict(ws.state.get("lite_transforms") or {})
         is_spine_pack = (ws.state.get("animation") or {}).get("mode") == "spine"
+        use_live_portrait = bool(is_spine_pack and self.live_portrait_enabled)
         portrait_changed = False
         if portrait is not None:
             p_scale = float(portrait.get("scale", 1.0))
-            if not (0.2 <= p_scale <= 3.5):
-                raise ValueError("头像缩放比例必须在 0.2 到 3.5 之间。")
+            if not (0.15 <= p_scale <= 3.5):
+                raise ValueError("头像缩放比例必须在 0.15 到 3.5 之间。")
             new_portrait = {
                 "offset_x": round(max(-600.0, min(600.0, float(portrait.get("offset_x", 0.0)))), 1),
                 "offset_y": round(max(-600.0, min(600.0, float(portrait.get("offset_y", 0.0)))), 1),
@@ -2008,7 +2014,7 @@ class LiteSkinService:
                 )
             if transforms.get("portrait_gameplay") != new_portrait:
                 portrait_changed = True
-                if is_spine_pack:
+                if use_live_portrait:
                     # Live Spine 4.x portrait offset/scale hot-syncs directly via trigger cfg
                     runtime_changed = True
                 else:
@@ -2016,8 +2022,8 @@ class LiteSkinService:
             transforms["portrait_gameplay"] = new_portrait
         if standing is not None:
             s_scale = float(standing.get("scale", 1.0))
-            if not (0.2 <= s_scale <= 3.5):
-                raise ValueError("立绘缩放比例必须在 0.2 到 3.5 之间。")
+            if not (0.15 <= s_scale <= 3.5):
+                raise ValueError("立绘缩放比例必须在 0.15 到 3.5 之间。")
             new_standing = {
                 "offset_x": round(max(-600.0, min(600.0, float(standing.get("offset_x", 0.0)))), 1),
                 "offset_y": round(max(-600.0, min(600.0, float(standing.get("offset_y", 0.0)))), 1),
@@ -2033,7 +2039,7 @@ class LiteSkinService:
 
         deployed_map, _, _ = self._deployed_pack_map()
         is_deployed = pack_id.casefold() in deployed_map
-        portrait_live_applicable = bool(portrait_changed and is_spine_pack)
+        portrait_live_applicable = bool(portrait_changed and use_live_portrait)
         live_synced = (
             self.sync_live_trigger_config()
             if (is_deployed and (runtime_changed or scene_placements is not None or portrait_live_applicable))
@@ -2216,9 +2222,53 @@ class LiteSkinService:
             assigned = self.find_default_adapter_for_hero(orig_hero) or self._registry.default()
 
         # Universal cross-hero normalized scale: preview matches patch_bundle() 1:1 on all 8 heroes.
+        # Keep base metrics unmultiplied by mm_compensation_ratio because UI projection applies
+        # proj["mm_compensation_ratio"] from scene_metrics once.
         metrics = fallback_preview_metrics(package)
         used_game_metrics = True
         metrics_warning: str | None = None
+
+        scene_metrics: dict | None = None
+        try:
+            from spine_manager_core import (
+                _bundle_contracts,
+                _bundle_path,
+                measure_bundle_scene_metrics,
+                target_for_adapter_id,
+            )
+
+            game = self.resolve_game()
+            if game is not None and game.complete:
+                candidate_adapters = self._assigned_adapters_for_pack(pack_id)
+                if not candidate_adapters and assigned is not None:
+                    candidate_adapters = [assigned]
+                for cand_adapter in candidate_adapters:
+                    spine_target = target_for_adapter_id(
+                        cand_adapter.adapter_id, self._registry
+                    )
+                    if spine_target is None:
+                        continue
+                    contracts = _bundle_contracts(spine_target)
+                    if not contracts:
+                        continue
+                    bundle_file = _bundle_path(game, contracts[0])
+                    if not bundle_file.is_file():
+                        continue
+                    measured = measure_bundle_scene_metrics(
+                        bundle_file,
+                        spine_target.prefix,
+                        unity_version=contracts[0].unity_version,
+                    )
+                    if measured is not None:
+                        scene_metrics = measured
+                        break
+        except Exception as exc:
+            get_logger().debug(
+                "Could not measure bundle scene metrics for preview (%s): %s",
+                pack_id,
+                exc,
+            )
+            scene_metrics = None
 
         live_portrait_rule: dict | None = None
         try:
@@ -2228,8 +2278,40 @@ class LiteSkinService:
                 from core.portrait_3d_generator import compute_live_portrait_rule
             pa_meta = ws.state.get("portrait_animation")
             has_pa = isinstance(pa_meta, dict) and bool(pa_meta.get("file"))
+            # Use the converted Spine 4.2 preview directory so Spine 3.8 packs preview live portraits too.
+            live_anim_dir = (
+                package.json_path.parent
+                if isinstance(getattr(package, "json_path", None), Path)
+                and package.json_path.parent.is_dir()
+                else (ws.directory / "animation")
+            )
+            # When Spine 3.8 JSON was converted into animation-preview/normalized/ while
+            # a single-page atlas remained in the parent folder, mirror atlas/textures beside it
+            # so compute_live_portrait_rule()'s non-recursive scan locates all Spine files.
+            if (
+                live_anim_dir != (ws.directory / "animation")
+                and isinstance(getattr(package, "atlas_path", None), Path)
+                and package.atlas_path.is_file()
+                and package.atlas_path.parent.resolve() != live_anim_dir.resolve()
+            ):
+                dest_atlas = live_anim_dir / package.atlas_path.name
+                if not dest_atlas.is_file():
+                    shutil.copy2(package.atlas_path, dest_atlas)
+                for page in getattr(runtime, "pages", ()) or ():
+                    page_path = getattr(page, "path", None)
+                    if isinstance(page_path, Path) and page_path.is_file():
+                        dest_png = live_anim_dir / page_path.name
+                        if not dest_png.is_file():
+                            shutil.copy2(page_path, dest_png)
+                if (
+                    isinstance(getattr(package, "texture_path", None), Path)
+                    and package.texture_path.is_file()
+                ):
+                    dest_tex = live_anim_dir / package.texture_path.name
+                    if not dest_tex.is_file():
+                        shutil.copy2(package.texture_path, dest_tex)
             live_portrait_rule = compute_live_portrait_rule(
-                ws.directory / "animation",
+                live_anim_dir,
                 offset_x=0.0,
                 offset_y=0.0,
                 scale=1.0,
@@ -2246,6 +2328,7 @@ class LiteSkinService:
             "page_images": page_images,
             "pose": pose,
             "metrics": metrics,
+            "scene_metrics": scene_metrics,
             "animations": list(package.animations),
             "default_animation": default_preview_animation(list(package.animations)),
             "target_hero_display": self.hero_display_name(assigned.hero),

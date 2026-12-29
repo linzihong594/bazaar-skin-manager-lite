@@ -9,6 +9,7 @@ original game asset at runtime.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -1844,11 +1845,24 @@ class StudioWorkspace:
                     from portrait_frame import transform_standing_file_in_place
 
                     s_cfg = lite_transforms.get("standing_overlay") or {}
+                    standing_kwargs: dict = {
+                        "offset_x": float(s_cfg.get("offset_x", 0.0)),
+                        "offset_y": float(s_cfg.get("offset_y", 0.0)),
+                        "scale": float(s_cfg.get("scale", 1.0)),
+                    }
+                    try:
+                        sig_params = inspect.signature(
+                            transform_standing_file_in_place
+                        ).parameters
+                    except (TypeError, ValueError):
+                        sig_params = {}
+                    if "uniform_offset" in sig_params:
+                        standing_kwargs["uniform_offset"] = True
+                    if "expand_canvas" in sig_params:
+                        standing_kwargs["expand_canvas"] = True
                     transform_standing_file_in_place(
                         standing_overlay,
-                        offset_x=float(s_cfg.get("offset_x", 0.0)),
-                        offset_y=float(s_cfg.get("offset_y", 0.0)),
-                        scale=float(s_cfg.get("scale", 1.0)),
+                        **standing_kwargs,
                     )
                 materialized.append(workspace)
             deploy_kwargs: dict = {

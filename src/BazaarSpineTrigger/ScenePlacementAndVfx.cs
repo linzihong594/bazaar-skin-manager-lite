@@ -21,6 +21,9 @@ namespace BazaarSpineTrigger
         public bool Captured;
         public Vector3 OrigLocalPosition;
         public Vector3 OrigLocalScale;
+        public bool SkeletonScaleCaptured;
+        public float OrigSkeletonLocalScaleX;
+        public bool IsGraphic;
         public float ChildScaleYRatio = 1f;
         public GameObject SkinRoot;
         public Transform SkeletonTransform;
@@ -53,6 +56,20 @@ namespace BazaarSpineTrigger
             Captured = true;
         }
 
+        public void EnsureSkeletonCaptured(Transform skelTr)
+        {
+            if (skelTr == null)
+            {
+                return;
+            }
+            if (!SkeletonScaleCaptured || SkeletonTransform != skelTr)
+            {
+                SkeletonTransform = skelTr;
+                OrigSkeletonLocalScaleX = skelTr.localScale.x;
+                SkeletonScaleCaptured = true;
+            }
+        }
+
         public void RestoreOriginal()
         {
             if (!Captured)
@@ -61,6 +78,12 @@ namespace BazaarSpineTrigger
             }
             transform.localPosition = OrigLocalPosition;
             transform.localScale = OrigLocalScale;
+            if (SkeletonScaleCaptured && SkeletonTransform != null && SkeletonTransform != transform)
+            {
+                Vector3 skelScale = SkeletonTransform.localScale;
+                skelScale.x = OrigSkeletonLocalScaleX;
+                SkeletonTransform.localScale = skelScale;
+            }
         }
 
         private void LateUpdate()
@@ -71,12 +94,18 @@ namespace BazaarSpineTrigger
             }
             // Prevent original left-facing hero prefabs (Mak/Pygmalien/Stelle/Karnok)
             // or PvP transition timelines from horizontally mirroring the local player's custom skin.
+            // Flip on SkeletonTransform itself when intermediate nodes exist so child localPositions
+            // are never mirrored into a horizontal jump.
             Transform checkTr = SkeletonTransform != null ? SkeletonTransform : transform;
             if (checkTr.lossyScale.x < 0f)
             {
-                Vector3 s = transform.localScale;
+                if (SkeletonTransform != null && SkeletonTransform != transform)
+                {
+                    EnsureSkeletonCaptured(SkeletonTransform);
+                }
+                Vector3 s = checkTr.localScale;
                 s.x = -s.x;
-                transform.localScale = s;
+                checkTr.localScale = s;
             }
         }
     }
@@ -84,6 +113,104 @@ namespace BazaarSpineTrigger
     internal static class ScenePlacementHelper
     {
         private const float WorldUnitsPerUiUnit = 0.01f;
+
+        private static bool _skeletonGraphicChecked;
+        private static Type _cachedSkeletonGraphicType;
+        private static FieldInfo _skeletonGraphicDataAssetField;
+        private static PropertyInfo _skeletonGraphicDataAssetProp;
+
+        private static Type GetSkeletonGraphicType()
+        {
+            if (!_skeletonGraphicChecked)
+            {
+                _skeletonGraphicChecked = true;
+                _cachedSkeletonGraphicType = AccessTools.TypeByName("Spine.Unity.SkeletonGraphic");
+                if (_cachedSkeletonGraphicType != null)
+                {
+                    _skeletonGraphicDataAssetField = AccessTools.Field(
+                        _cachedSkeletonGraphicType,
+                        "skeletonDataAsset");
+                    if (_skeletonGraphicDataAssetField == null)
+                    {
+                        _skeletonGraphicDataAssetProp = AccessTools.Property(
+                            _cachedSkeletonGraphicType,
+                            "skeletonDataAsset");
+                    }
+                }
+            }
+            return _cachedSkeletonGraphicType;
+        }
+
+        private static bool IsSkeletonGraphicComponent(Component comp)
+        {
+            if (comp == null)
+            {
+                return false;
+            }
+            Type graphicType = GetSkeletonGraphicType();
+            return graphicType != null && graphicType.IsInstanceOfType(comp);
+        }
+
+        private static UnityEngine.Object GetSkeletonDataAssetCompat(Component skeleton)
+        {
+            if (skeleton == null)
+            {
+                return null;
+            }
+            if (IsSkeletonGraphicComponent(skeleton))
+            {
+                if (_skeletonGraphicDataAssetField != null)
+                {
+                    return _skeletonGraphicDataAssetField.GetValue(skeleton) as UnityEngine.Object;
+                }
+                if (_skeletonGraphicDataAssetProp != null)
+                {
+                    return _skeletonGraphicDataAssetProp.GetValue(skeleton, null) as UnityEngine.Object;
+                }
+                return null;
+            }
+            return SpineAnimationHelper.GetSkeletonDataAsset(skeleton);
+        }
+
+        private static List<Component> CollectSceneSkeletons(Transform root)
+        {
+            List<Component> result = new List<Component>();
+            if (root == null)
+            {
+                return result;
+            }
+            Type skelAnimType = SpineAnimationHelper.SkeletonAnimationType;
+            if (skelAnimType != null)
+            {
+                Component[] anims = root.GetComponentsInChildren(skelAnimType, true);
+                if (anims != null)
+                {
+                    for (int i = 0; i < anims.Length; i++)
+                    {
+                        if (anims[i] != null)
+                        {
+                            result.Add(anims[i]);
+                        }
+                    }
+                }
+            }
+            Type skelGraphicType = GetSkeletonGraphicType();
+            if (skelGraphicType != null)
+            {
+                Component[] graphics = root.GetComponentsInChildren(skelGraphicType, true);
+                if (graphics != null)
+                {
+                    for (int i = 0; i < graphics.Length; i++)
+                    {
+                        if (graphics[i] != null)
+                        {
+                            result.Add(graphics[i]);
+                        }
+                    }
+                }
+            }
+            return result;
+        }
 
         private static Transform ResolveSceneSkeletonTransform(Transform placementNode, Component skeleton)
         {
@@ -120,9 +247,9 @@ namespace BazaarSpineTrigger
             return prod > 0.0001f ? prod : 1f;
         }
 
-        private static float GetMainMenuOrigScaleY(GameObject skinRoot, Type skelType, string prefix)
+        private static float GetMainMenuOrigScaleY(GameObject skinRoot, string prefix, bool wantGraphic)
         {
-            if (skinRoot == null || skelType == null)
+            if (skinRoot == null)
             {
                 return 0f;
             }
@@ -131,20 +258,26 @@ namespace BazaarSpineTrigger
             {
                 return 0f;
             }
-            Component[] skeletons = mainNode.GetComponentsInChildren(skelType, true);
-            if (skeletons == null || skeletons.Length == 0)
+            List<Component> skeletons = CollectSceneSkeletons(mainNode);
+            if (skeletons.Count == 0)
             {
                 return 0f;
             }
             float fallbackSy = 0f;
-            foreach (Component skeleton in skeletons)
+            for (int i = 0; i < skeletons.Count; i++)
             {
+                Component skeleton = skeletons[i];
                 if (skeleton == null)
                 {
                     continue;
                 }
                 Transform target = ResolveSceneSkeletonTransform(mainNode, skeleton);
                 if (target == null)
+                {
+                    continue;
+                }
+                bool isGraphic = IsSkeletonGraphicComponent(skeleton) && (target is RectTransform);
+                if (isGraphic != wantGraphic)
                 {
                     continue;
                 }
@@ -159,7 +292,7 @@ namespace BazaarSpineTrigger
                 }
                 if (!string.IsNullOrEmpty(prefix))
                 {
-                    UnityEngine.Object dataAsset = SpineAnimationHelper.GetSkeletonDataAsset(skeleton);
+                    UnityEngine.Object dataAsset = GetSkeletonDataAssetCompat(skeleton);
                     if (dataAsset != null && TriggerConfig.PrefixesEquivalent(dataAsset.name, prefix))
                     {
                         return sy;
@@ -206,8 +339,7 @@ namespace BazaarSpineTrigger
             {
                 return;
             }
-            Type skelType = SpineAnimationHelper.SkeletonAnimationType;
-            if (skelType == null)
+            if (SpineAnimationHelper.SkeletonAnimationType == null && GetSkeletonGraphicType() == null)
             {
                 return;
             }
@@ -224,21 +356,27 @@ namespace BazaarSpineTrigger
                 return;
             }
 
-            Component[] skeletons = placementNode.GetComponentsInChildren(skelType, true);
-            if (skeletons == null || skeletons.Length == 0)
+            List<Component> skeletons = CollectSceneSkeletons(placementNode);
+            if (skeletons.Count == 0)
             {
                 return;
             }
 
             bool appliedAny = false;
-            foreach (Component skeleton in skeletons)
+            HashSet<int> appliedTargetIds = new HashSet<int>();
+            for (int i = 0; i < skeletons.Count; i++)
             {
+                Component skeleton = skeletons[i];
                 if (skeleton == null)
                 {
                     continue;
                 }
-                LiveSpinePortraitHelper.TryCaptureMaterialFromSkeleton(skeleton);
-                UnityEngine.Object dataAsset = SpineAnimationHelper.GetSkeletonDataAsset(skeleton);
+                bool isGraphicComp = IsSkeletonGraphicComponent(skeleton);
+                if (!isGraphicComp)
+                {
+                    LiveSpinePortraitHelper.TryCaptureMaterialFromSkeleton(skeleton);
+                }
+                UnityEngine.Object dataAsset = GetSkeletonDataAssetCompat(skeleton);
                 if (dataAsset == null)
                 {
                     continue;
@@ -259,6 +397,10 @@ namespace BazaarSpineTrigger
                 {
                     continue;
                 }
+                if (!appliedTargetIds.Add(target.GetInstanceID()))
+                {
+                    continue;
+                }
 
                 ScenePlacementAnchor anchor = target.GetComponent<ScenePlacementAnchor>();
                 if (anchor == null)
@@ -266,14 +408,15 @@ namespace BazaarSpineTrigger
                     anchor = target.gameObject.AddComponent<ScenePlacementAnchor>();
                 }
                 anchor.EnsureCaptured();
+                anchor.EnsureSkeletonCaptured(skeleton.transform);
+                anchor.IsGraphic = isGraphicComp && (target is RectTransform);
                 anchor.ChildScaleYRatio = GetChildScaleYRatio(target, skeleton.transform);
                 anchor.SkinRoot = skinRoot;
-                anchor.SkeletonTransform = skeleton.transform;
                 anchor.PlacementName = placementName;
                 anchor.Prefix = prefix;
                 anchor.IsLocalPlayer = true;
 
-                float mainMenuScaleY = GetMainMenuOrigScaleY(skinRoot, skelType, prefix);
+                float mainMenuScaleY = GetMainMenuOrigScaleY(skinRoot, prefix, anchor.IsGraphic);
                 ApplyRuleToAnchor(anchor, mainMenuScaleY);
                 appliedAny = true;
             }
@@ -321,7 +464,7 @@ namespace BazaarSpineTrigger
                     _particleSystemType, "Stop", new Type[] { typeof(bool) });
             }
             _skeletonRendererType = AccessTools.TypeByName("Spine.Unity.SkeletonRenderer");
-            _skeletonGraphicType = AccessTools.TypeByName("Spine.Unity.SkeletonGraphic");
+            _skeletonGraphicType = GetSkeletonGraphicType();
             _skeletonPartsRendererType = AccessTools.TypeByName("Spine.Unity.SkeletonPartsRenderer");
             _vfxTriggerType = AccessTools.TypeByName("SkeletonAnimationVfxTrigger");
             _vfxEventHandlerType = AccessTools.TypeByName("SpineAnimationVFXEventHandler");
@@ -460,7 +603,8 @@ namespace BazaarSpineTrigger
                     if (renderer != null)
                     {
                         VfxRenderers.Add(renderer);
-                        if (string.Equals(go.name, "LivePortraitDisplay", StringComparison.Ordinal))
+                        if (string.Equals(go.name, "LivePortraitDisplay", StringComparison.Ordinal) ||
+                            string.Equals(go.name, "LivePortraitPopOut", StringComparison.Ordinal))
                         {
                             MarkProtectedSubtree(go, root, VfxProtectedObjectIds, VfxProtectedAncestorIds);
                         }
@@ -607,24 +751,23 @@ namespace BazaarSpineTrigger
             {
                 return false;
             }
-            Type skelType = SpineAnimationHelper.SkeletonAnimationType;
-            if (skelType == null)
+            List<Component> skeletons = CollectSceneSkeletons(container.transform);
+            if (skeletons.Count == 0)
             {
                 return false;
             }
-            Component[] skeletons = container.GetComponentsInChildren(skelType, true);
-            if (skeletons == null || skeletons.Length == 0)
+            for (int i = 0; i < skeletons.Count; i++)
             {
-                return false;
-            }
-            foreach (Component skeleton in skeletons)
-            {
+                Component skeleton = skeletons[i];
                 if (skeleton == null)
                 {
                     continue;
                 }
-                LiveSpinePortraitHelper.TryCaptureMaterialFromSkeleton(skeleton);
-                UnityEngine.Object dataAsset = SpineAnimationHelper.GetSkeletonDataAsset(skeleton);
+                if (!IsSkeletonGraphicComponent(skeleton))
+                {
+                    LiveSpinePortraitHelper.TryCaptureMaterialFromSkeleton(skeleton);
+                }
+                UnityEngine.Object dataAsset = GetSkeletonDataAssetCompat(skeleton);
                 if (dataAsset == null || string.IsNullOrEmpty(dataAsset.name))
                 {
                     continue;
@@ -672,12 +815,14 @@ namespace BazaarSpineTrigger
             }
 
             float finalMult = baseMult * rule.ScaleMultiplier;
-            float dx = rule.OffsetX * WorldUnitsPerUiUnit;
-            float dy = rule.OffsetY * WorldUnitsPerUiUnit;
+            float offsetUnits = anchor.IsGraphic ? 1f : WorldUnitsPerUiUnit;
+            float dx = rule.OffsetX * offsetUnits;
+            float dy = rule.OffsetY * offsetUnits;
 
             // Official prefabs for Mak/Pygmalien/Stelle/Karnok use negative localScale.x
             // in PvpScreen (and Karnok in EndOfDay/EndOfGame) to flip left-facing vanilla art.
-            // Keep the local player's custom Spine skin un-mirrored (world lossyScale.x > 0).
+            // Keep the local player's custom Spine skin un-mirrored (world lossyScale.x > 0)
+            // and compensate parentSignX on local X displacement so drag direction matches screen X.
             float parentSignX =
                 (anchor.transform.parent != null && anchor.transform.parent.lossyScale.x < 0f)
                     ? -1f
@@ -689,30 +834,50 @@ namespace BazaarSpineTrigger
                 anchor.OrigLocalScale.y * finalMult,
                 anchor.OrigLocalScale.z);
             Vector3 newPos = new Vector3(
-                anchor.OrigLocalPosition.x + dx,
+                anchor.OrigLocalPosition.x + dx * parentSignX,
                 anchor.OrigLocalPosition.y + dy,
                 anchor.OrigLocalPosition.z);
 
             anchor.transform.localScale = newScale;
             anchor.transform.localPosition = newPos;
-            // Eliminate first-frame mirror flicker when intermediate child transforms
-            // between anchor and SkeletonTransform carry negative localScale.x.
-            if (anchor.SkeletonTransform != null && anchor.SkeletonTransform.lossyScale.x < 0f)
+
+            // When intermediate child transforms between anchor and SkeletonTransform carry
+            // negative localScale.x, apply the un-mirror flip idempotently on SkeletonTransform
+            // itself (derived from OrigSkeletonLocalScaleX) instead of flipping anchor.localScale.x,
+            // preventing intermediate child localPositions from jumping horizontally.
+            Transform skelTr = anchor.SkeletonTransform;
+            if (skelTr != null && skelTr != anchor.transform)
             {
-                newScale.x = -newScale.x;
-                anchor.transform.localScale = newScale;
+                anchor.EnsureSkeletonCaptured(skelTr);
+                float skelParentSignX =
+                    (skelTr.parent != null && skelTr.parent.lossyScale.x < 0f)
+                        ? -1f
+                        : 1f;
+                float desiredSkelX = Math.Abs(anchor.OrigSkeletonLocalScaleX) * skelParentSignX;
+                Vector3 skelScale = skelTr.localScale;
+                if (Math.Abs(skelScale.x - desiredSkelX) > 0.0001f)
+                {
+                    skelScale.x = desiredSkelX;
+                    skelTr.localScale = skelScale;
+                }
+                if (skelTr.lossyScale.x < 0f)
+                {
+                    skelScale.x = -desiredSkelX;
+                    skelTr.localScale = skelScale;
+                }
             }
 
             string logKey = string.Format(
                 CultureInfo.InvariantCulture,
-                "{0}|{1}|{2:F3}|{3:F2}|{4:F2}|{5:F3}|{6:F4}",
+                "{0}|{1}|{2:F3}|{3:F2}|{4:F2}|{5:F3}|{6:F4}|{7}",
                 anchor.Prefix,
                 anchor.PlacementName,
                 baseMult,
                 rule.OffsetX,
                 rule.OffsetY,
                 rule.ScaleMultiplier,
-                newScale.x);
+                newScale.x,
+                anchor.IsGraphic ? "G" : "W");
             if (!string.Equals(anchor.LastLoggedKey, logKey, StringComparison.Ordinal))
             {
                 anchor.LastLoggedKey = logKey;
@@ -720,7 +885,7 @@ namespace BazaarSpineTrigger
                 {
                     Plugin.Log.LogInfo(string.Format(
                         CultureInfo.InvariantCulture,
-                        "ScenePlacement {0}.{1}: origPos=({2:F2},{3:F2}) origScale=({4:F4},{5:F4}) norm={6:F3} user=({7:F1},{8:F1},{9:F2}x) -> pos=({10:F2},{11:F2}) scale=({12:F4},{13:F4})",
+                        "ScenePlacement {0}.{1}: origPos=({2:F2},{3:F2}) origScale=({4:F4},{5:F4}) norm={6:F3} user=({7:F1},{8:F1},{9:F2}x) -> pos=({10:F2},{11:F2}) scale=({12:F4},{13:F4}) graphic={14}",
                         anchor.Prefix,
                         anchor.PlacementName,
                         anchor.OrigLocalPosition.x,
@@ -734,14 +899,14 @@ namespace BazaarSpineTrigger
                         newPos.x,
                         newPos.y,
                         newScale.x,
-                        newScale.y));
+                        newScale.y,
+                        anchor.IsGraphic));
                 }
             }
         }
 
         public static void ReapplyAllLive()
         {
-            Type skelType = SpineAnimationHelper.SkeletonAnimationType;
             for (int i = ScenePlacementAnchor.ActiveAnchors.Count - 1; i >= 0; i--)
             {
                 ScenePlacementAnchor anchor = ScenePlacementAnchor.ActiveAnchors[i];
@@ -759,7 +924,7 @@ namespace BazaarSpineTrigger
                     anchor.RestoreOriginal();
                     continue;
                 }
-                float mainMenuScaleY = GetMainMenuOrigScaleY(anchor.SkinRoot, skelType, anchor.Prefix);
+                float mainMenuScaleY = GetMainMenuOrigScaleY(anchor.SkinRoot, anchor.Prefix, anchor.IsGraphic);
                 ApplyRuleToAnchor(anchor, mainMenuScaleY);
                 Transform plcNode =
                     (anchor.SkinRoot != null && !string.IsNullOrEmpty(anchor.PlacementName))

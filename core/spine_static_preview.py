@@ -55,11 +55,40 @@ class PreviewMetrics:
     reference_pixels_per_spine_unit: float
 
 
+def _mm_compensation_ratio_from_metrics(bundle_metrics: dict | None) -> float:
+    """Return mm_compensation / ideal_mm_compensation residual ratio (1.0 when unclamped or absent)."""
+    if not isinstance(bundle_metrics, dict):
+        return 1.0
+    if "mm_compensation" in bundle_metrics and "ideal_mm_compensation" in bundle_metrics:
+        try:
+            comp = float(bundle_metrics["mm_compensation"])
+            ideal = float(bundle_metrics["ideal_mm_compensation"])
+            if ideal > 1e-6 and comp > 0.0:
+                return comp / ideal
+        except (TypeError, ValueError):
+            pass
+    if "mm_compensation_ratio" in bundle_metrics:
+        try:
+            ratio = float(bundle_metrics["mm_compensation_ratio"])
+            if ratio > 1e-6:
+                return ratio
+        except (TypeError, ValueError):
+            pass
+    return 1.0
+
+
 def fallback_preview_metrics(
     package: SpinePackage,
     scale_multiplier: float = 1.0,
+    *,
+    bundle_metrics: dict | None = None,
 ) -> PreviewMetrics:
-    """Universal cross-hero preview metrics matching patch_bundle()'s normalized scale."""
+    """Universal cross-hero preview metrics matching patch_bundle()'s normalized scale.
+
+    When ``bundle_metrics`` is provided and target MainMenu compensation hit the
+    ``[0.4, 2.5]`` clamp, scales ``reference_pixels_per_spine_unit`` by
+    ``mm_compensation / ideal_mm_compensation`` to match in-game rendering.
+    """
     replacement = json.loads(package.json_path.read_text(encoding="utf-8-sig"))
     replacement_height = max(1.0, float(replacement.get("skeleton", {}).get("height") or 1800.0))
     skeleton_data_scale = (
@@ -68,10 +97,11 @@ def fallback_preview_metrics(
         / (replacement_height / max(package.atlas_scale, 1e-4))
         * scale_multiplier
     )
+    mm_ratio = _mm_compensation_ratio_from_metrics(bundle_metrics)
     return PreviewMetrics(
         skeleton_data_scale=skeleton_data_scale,
         reference_pixels_per_spine_unit=(
-            skeleton_data_scale * CANVAS_PIXELS_PER_UNIT * HERO_PLACEHOLDER_SCALE
+            skeleton_data_scale * CANVAS_PIXELS_PER_UNIT * HERO_PLACEHOLDER_SCALE * mm_ratio
         ),
     )
 
@@ -108,10 +138,16 @@ def calculate_preview_metrics(
     package: SpinePackage,
     target: SpineTarget,
     scale_multiplier: float = 1.0,
+    *,
+    bundle_metrics: dict | None = None,
 ) -> PreviewMetrics:
-    """Return exact universal cross-hero scale metrics (identical across all 8 heroes)."""
+    """Return exact universal cross-hero scale metrics (optionally adjusted by bundle_metrics)."""
     _ = game, target
-    return fallback_preview_metrics(package, scale_multiplier=scale_multiplier)
+    return fallback_preview_metrics(
+        package,
+        scale_multiplier=scale_multiplier,
+        bundle_metrics=bundle_metrics,
+    )
 
 
 def _unpremultiply_rgba(image: Image.Image) -> Image.Image:
