@@ -75,6 +75,7 @@ from core.updater import (
     check_latest_release,
     cleanup_redundant_installers,
     consume_post_update_notice,
+    retarget_app_shortcuts,
 )
 from ui.animations import (
     FRAME_MS,
@@ -3099,6 +3100,10 @@ class BazaarSkinLiteApp(
         except Exception as exc:
             get_logger().info("启动清理旧安装包跳过: %s", exc)
             return
+        try:
+            retarget_app_shortcuts()
+        except Exception:
+            pass
         if report.removed_files:
             mb = report.freed_bytes / (1024 * 1024)
             cur = str(self.status_label.cget("text") or "")

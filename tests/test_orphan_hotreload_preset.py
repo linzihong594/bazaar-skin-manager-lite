@@ -210,7 +210,7 @@ class TestBindingPresets(unittest.TestCase):
                     places=1,
                 )
                 self.assertTrue(reloaded.state["lite_settings_dirty"])
-                self.assertEqual(upd.APP_VERSION, "3.2.8")
+                self.assertEqual(upd.APP_VERSION, "3.2.9")
 
 
 class TestV326Fixes(unittest.TestCase):
@@ -487,6 +487,50 @@ class TestV326Fixes(unittest.TestCase):
         self.assertIn("MaxPreloadedDirs = 4", live_cs)
         self.assertIn("MaxCachedOriginalAssets = 4", opp_cs)
         self.assertIn("24L * 1024 * 1024", opp_cs)
+
+    def test_updater_retargets_shortcuts_inside_replaced_block_and_startup_noop_non_win(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / "大巴扎's工具"
+            app_dir.mkdir(parents=True)
+            old_exe = app_dir / "BazaarSkinManagerLite-v3.2.8.exe"
+            old_exe.write_bytes(b"MZ" + b"\x00" * 64)
+            new_exe = root / "updates" / "BazaarSkinManagerLite-v3.2.9.exe"
+            new_exe.parent.mkdir(parents=True)
+            new_exe.write_bytes(b"MZ" + b"\x00" * 64)
+
+            with patch.object(upd, "updates_dir", return_value=root / "updates"), \
+                 patch.object(upd.subprocess, "Popen") as mock_popen:
+                ps_path = upd.launch_self_replace_updater(
+                    new_exe,
+                    target_exe_override=old_exe,
+                    wait_pids_override=[999999],
+                    relaunch=True,
+                    new_version="3.2.9",
+                )
+                self.assertTrue(mock_popen.called)
+
+            ps_text = ps_path.read_text(encoding="utf-8-sig")
+            idx_if = ps_text.index("if ($replaced) {")
+            idx_else = ps_text.index("} else {")
+            idx_wsh = ps_text.index("WScript.Shell")
+            idx_start = ps_text.index("Start-Process -FilePath $dst")
+            self.assertTrue(idx_if < idx_wsh < idx_start < idx_else)
+            for folder_token in (
+                "CommonDesktopDirectory",
+                "Programs",
+                "TaskBar",
+                "StartMenu",
+                "TargetPath",
+                "WorkingDirectory",
+                "IconLocation",
+                "大巴扎''s工具",
+            ):
+                self.assertIn(folder_token, ps_text)
+            self.assertIn("Write-UpdLog ('Updated shortcut: '", ps_text)
+
+            with patch.object(upd, "is_frozen_exe", return_value=False):
+                self.assertFalse(upd.retarget_app_shortcuts())
 
 
 if __name__ == "__main__":

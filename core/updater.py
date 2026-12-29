@@ -21,7 +21,7 @@ from typing import Callable
 from app_logging import get_logger
 from paths import app_dir, data_root
 
-APP_VERSION = "3.2.8"
+APP_VERSION = "3.2.9"
 GITHUB_REPO = "linzihong594/bazaar-skin-manager-lite"
 GITHUB_WEB_BASE = "https://github.com"
 GITHUB_RELEASES_PAGE = f"{GITHUB_WEB_BASE}/{GITHUB_REPO}/releases"
@@ -942,6 +942,144 @@ def _clean_env_for_relaunch() -> dict[str, str]:
     return env
 
 
+def _build_retarget_shortcuts_ps(
+    target_exe: Path,
+    old_exe: Path | None = None,
+    *,
+    log_fn_name: str | None = None,
+) -> str:
+    """Build a PowerShell 5.1 snippet that retargets Windows .lnk shortcuts to target_exe."""
+    old_str = str(old_exe) if old_exe is not None else ""
+    log_line = (
+        f"                    {log_fn_name} ('Updated shortcut: ' + $lnk.FullName + ' -> ' + $scDst)\r\n"
+        if log_fn_name
+        else ""
+    )
+    return (
+        "    try {\r\n"
+        f"        $scDst = {_ps_quote(str(target_exe))}\r\n"
+        f"        $scOld = {_ps_quote(old_str)}\r\n"
+        "        $scDstDir = Split-Path -Parent $scDst\r\n"
+        "        $scOldLower = ''\r\n"
+        "        if ($scOld) { $scOldLower = $scOld.ToLowerInvariant() }\r\n"
+        "        $scDstLower = $scDst.ToLowerInvariant()\r\n"
+        "        $scDstDirLower = $scDstDir.TrimEnd('\\', '/').ToLowerInvariant()\r\n"
+        "        $scRoots = @(\r\n"
+        "            @{ Path = [Environment]::GetFolderPath('Desktop'); Recurse = $false },\r\n"
+        "            @{ Path = [Environment]::GetFolderPath('CommonDesktopDirectory'); Recurse = $false },\r\n"
+        "            @{ Path = [Environment]::GetFolderPath('Programs'); Recurse = $true },\r\n"
+        "            @{ Path = (Join-Path $env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar'); Recurse = $false },\r\n"
+        "            @{ Path = (Join-Path $env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\StartMenu'); Recurse = $false },\r\n"
+        "            @{ Path = $scDstDir; Recurse = $false }\r\n"
+        "        )\r\n"
+        "        $wsh = New-Object -ComObject WScript.Shell\r\n"
+        "        $seenLnk = @{}\r\n"
+        "        foreach ($root in $scRoots) {\r\n"
+        "            if (-not $root.Path -or -not (Test-Path -LiteralPath $root.Path)) { continue }\r\n"
+        "            $lnks = Get-ChildItem -LiteralPath $root.Path -Filter '*.lnk' -File -ErrorAction SilentlyContinue\r\n"
+        "            if ($root.Recurse) {\r\n"
+        "                $lnks = Get-ChildItem -LiteralPath $root.Path -Filter '*.lnk' -File -Recurse -ErrorAction SilentlyContinue\r\n"
+        "            }\r\n"
+        "            foreach ($lnk in $lnks) {\r\n"
+        "                try {\r\n"
+        "                    $lnkKey = $lnk.FullName.ToLowerInvariant()\r\n"
+        "                    if ($seenLnk.ContainsKey($lnkKey)) { continue }\r\n"
+        "                    $seenLnk[$lnkKey] = $true\r\n"
+        "                    $sc = $wsh.CreateShortcut($lnk.FullName)\r\n"
+        "                    $tp = [string]$sc.TargetPath\r\n"
+        "                    if (-not $tp) { continue }\r\n"
+        "                    $tpLower = $tp.ToLowerInvariant()\r\n"
+        "                    if ($tpLower -eq $scDstLower) { continue }\r\n"
+        "                    $tpDir = Split-Path -Parent $tp\r\n"
+        "                    $tpDirLower = ''\r\n"
+        "                    if ($tpDir) { $tpDirLower = $tpDir.TrimEnd('\\', '/').ToLowerInvariant() }\r\n"
+        "                    $tpLeaf = Split-Path -Leaf $tp\r\n"
+        "                    $matchOld = ($scOldLower -and $tpLower -eq $scOldLower)\r\n"
+        "                    $matchSameDir = ($tpDirLower -eq $scDstDirLower -and $tpLeaf -match '^(BazaarSkinManagerLite-v\\d+\\.\\d+\\.\\d+\\.exe|BazaarSkinManagerLite\\.exe|大巴扎Mod皮肤管理器\\.exe)$')\r\n"
+        "                    $matchDangling = ((-not (Test-Path -LiteralPath $tp)) -and $tpLeaf -match '^BazaarSkinManagerLite-v\\d+\\.\\d+\\.\\d+\\.exe$')\r\n"
+        "                    if (-not ($matchOld -or $matchSameDir -or $matchDangling)) { continue }\r\n"
+        "                    $sc.TargetPath = $scDst\r\n"
+        "                    $curWd = [string]$sc.WorkingDirectory\r\n"
+        "                    if ([string]::IsNullOrWhiteSpace($curWd) -or $curWd.TrimEnd('\\', '/').ToLowerInvariant() -eq $tpDirLower) {\r\n"
+        "                        $sc.WorkingDirectory = $scDstDir\r\n"
+        "                    }\r\n"
+        "                    $curIcon = [string]$sc.IconLocation\r\n"
+        "                    if ($curIcon -and $curIcon.ToLowerInvariant().StartsWith($tpLower)) {\r\n"
+        "                        $sc.IconLocation = $scDst + ',0'\r\n"
+        "                    }\r\n"
+        "                    $sc.Save()\r\n"
+        f"{log_line}"
+        "                } catch {}\r\n"
+        "            }\r\n"
+        "        }\r\n"
+        "    } catch {}\r\n"
+    )
+
+
+def retarget_app_shortcuts(current_exe_override: Path | None = None) -> bool:
+    """Repair existing Windows .lnk shortcuts to point to the currently running EXE."""
+    if os.name != "nt":
+        return False
+    if current_exe_override is None and not is_frozen_exe():
+        return False
+    current_exe = (
+        current_exe_override.resolve()
+        if current_exe_override is not None
+        else Path(sys.executable).resolve()
+    )
+    if not current_exe.is_file():
+        return False
+
+    upd_dir = updates_dir()
+    upd_dir.mkdir(parents=True, exist_ok=True)
+    script_path = upd_dir / "retarget_shortcuts.ps1"
+    retarget_block = _build_retarget_shortcuts_ps(current_exe)
+    script = (
+        "$ErrorActionPreference = 'Continue'\r\n"
+        "$self = $MyInvocation.MyCommand.Path\r\n"
+        "try {\r\n"
+        f"{retarget_block}"
+        "} finally {\r\n"
+        "    Remove-Item -LiteralPath $self -Force -ErrorAction SilentlyContinue\r\n"
+        "}\r\n"
+    )
+    script_path.write_text(script, encoding="utf-8-sig")
+
+    creationflags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    )
+    ps_exe = (
+        Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        / "System32"
+        / "WindowsPowerShell"
+        / "v1.0"
+        / "powershell.exe"
+    )
+    ps_cmd = str(ps_exe) if ps_exe.is_file() else "powershell.exe"
+    subprocess.Popen(
+        [
+            ps_cmd,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            str(script_path),
+        ],
+        cwd=str(Path(os.environ.get("SystemRoot", r"C:\Windows"))),
+        env=_clean_env_for_relaunch(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+        close_fds=True,
+    )
+    return True
+
+
 def launch_self_replace_updater(
     downloaded_exe: Path,
     *,
@@ -989,6 +1127,11 @@ def launch_self_replace_updater(
             pass
     pids_literal = ", ".join(str(p) for p in wait_pids)
 
+    retarget_block = _build_retarget_shortcuts_ps(
+        target_exe,
+        old_exe,
+        log_fn_name="Write-UpdLog",
+    )
     relaunch_block = (
         '    Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst)\r\n'
         if relaunch
@@ -1047,6 +1190,7 @@ def launch_self_replace_updater(
         "    Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n"
         "    Get-ChildItem -LiteralPath (Split-Path -Parent $src) -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.exe', '.part') } | Remove-Item -Force -ErrorAction SilentlyContinue\r\n"
         "    try { (@{ from_version = $fromVer; to_version = $toVer; updated_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') } | ConvertTo-Json -Compress) | Set-Content -LiteralPath $noticeFile -Encoding UTF8 } catch {}\r\n"
+        f"{retarget_block}"
         f"{relaunch_block}"
         "} else {\r\n"
         "    Write-UpdLog 'Failed to replace EXE after retries.'\r\n"
