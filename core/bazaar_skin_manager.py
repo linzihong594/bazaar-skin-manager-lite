@@ -2049,6 +2049,43 @@ class IncrementalFallbackError(RuntimeError):
     """Raised when an incremental deploy precondition fails before mutation and must fall back to full install."""
 
 
+def _prune_orphan_mod_dirs(active_pack_paths: set[str]) -> list[Path]:
+    """Remove stale skin-pack directories left under mods_root() outside active_pack_paths.
+
+    Protects ``_orig_spine`` and unrelated user folders by only removing direct child
+    directories that contain ``mod.json`` or match manager-managed naming prefixes.
+    """
+    root = mods_root()
+    if not root.is_dir():
+        return []
+    removed: list[Path] = []
+    for child in list(root.iterdir()):
+        if not child.is_dir():
+            continue
+        name_cf = child.name.casefold()
+        if name_cf == "_orig_spine":
+            continue
+        try:
+            key = str(child.resolve()).casefold()
+        except OSError:
+            continue
+        if key in active_pack_paths:
+            continue
+        is_managed = (
+            (child / "mod.json").is_file()
+            or name_cf.startswith(("local.", "store.", ".incbak"))
+            or ".incbak-" in name_cf
+        )
+        if not is_managed:
+            continue
+        try:
+            shutil.rmtree(child, ignore_errors=True)
+            removed.append(child)
+        except OSError:
+            pass
+    return removed
+
+
 def install_many(
     runtime: Path,
     packs: list[Path],
@@ -2778,12 +2815,20 @@ def install_many(
         for bak_dir, _ in overwritten_pack_backups:
             if bak_dir.is_dir():
                 shutil.rmtree(bak_dir, ignore_errors=True)
+        active_dest_set = {
+            str(Path(str(entry.get("path") or "")).resolve()).casefold()
+            for entry in all_pack_records
+            if entry.get("path")
+        }
+        pruned_orphans = _prune_orphan_mod_dirs(active_dest_set)
+        if pruned_orphans:
+            LOGGER.info(
+                "Pruned %d orphan mod dir(s) under %s: %s",
+                len(pruned_orphans),
+                mods_root(),
+                ", ".join(p.name for p in pruned_orphans),
+            )
         if is_incremental:
-            active_dest_set = {
-                str(Path(str(entry.get("path") or "")).resolve()).casefold()
-                for entry in all_pack_records
-                if entry.get("path")
-            }
             for old_p in removed_pack_paths:
                 old_path = Path(str(old_p or ""))
                 if (
@@ -3363,6 +3408,8 @@ def uninstall() -> list[str]:
         removed.append(str(warning_path))
     elif warning_path.is_file():
         warning_path.unlink()
+    for orphan in _prune_orphan_mod_dirs(set()):
+        removed.append(str(orphan))
     return removed
 
 

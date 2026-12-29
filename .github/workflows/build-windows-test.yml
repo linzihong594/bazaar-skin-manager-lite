@@ -47,7 +47,8 @@ jobs:
             tests/test_perf_dialogs.py `
             tests/test_portrait_alignment_core.py `
             tests/test_portrait_alignment_ui.py `
-            tests/test_perf_p2.py -v
+            tests/test_perf_p2.py `
+            tests/test_orphan_hotreload_preset.py -v
 
       - name: Run legacy baseline tests (report only)
         continue-on-error: true

@@ -3484,15 +3484,17 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         return saved_result
 
     def _live_apply_without_close(self) -> None:
+        t0 = time.perf_counter()
         res = self._persist_current_settings()
         if res is None:
             return
+        elapsed_ms = max(1, round((time.perf_counter() - t0) * 1000))
         self.on_saved()
         if res.get("live_synced") and not res.get("requires_reinstall"):
-            self._show_live_status("✓ 已实时热更新到游戏（切场景/1秒内生效，无需重装）")
+            self._show_live_status(f"✓ 已实时热更新到游戏（{elapsed_ms}ms，切场景/1秒内生效，无需重装）")
         elif res.get("live_synced") and res.get("requires_reinstall"):
             self._show_live_status(
-                "✓ 分场景/实时动态头像已热更新（静态图/全局基准改动需关闭游戏后一键安装）",
+                f"✓ 分场景/实时动态头像已热更新（{elapsed_ms}ms，静态图/全局基准改动需关闭游戏后一键安装）",
                 color=TAG_WARN_TEXT,
             )
         else:

@@ -806,7 +806,7 @@ def compute_live_portrait_rule(
                     "ppu_norm": float(pcam["ppu_norm"]),
                     "offset_x": float(offset_x),
                     "offset_y": float(offset_y),
-                    "scale": max(0.2, min(3.5, float(scale))),
+                    "scale": max(0.15, min(5.0, float(scale))),
                     "hide_slots": cam_hide,
                 }
         except (OSError, ValueError, TypeError, KeyError):
@@ -943,6 +943,6 @@ def compute_live_portrait_rule(
         "ppu_norm": base_meta["ppu_norm"],
         "offset_x": round(float(offset_x), 1),
         "offset_y": round(float(offset_y), 1),
-        "scale": round(max(0.1, min(4.0, float(scale))), 3),
+        "scale": round(max(0.15, min(5.0, float(scale))), 3),
         "hide_slots": list(base_meta["hide_slots"]),
     }

@@ -799,6 +799,41 @@ class BazaarSkinLiteApp(
         )
         self.btn_undeploy.grid(row=1, column=0, sticky="ew", pady=(7, 0))
 
+        preset_row = ctk.CTkFrame(hero_actions, fg_color="transparent")
+        preset_row.grid(row=2, column=0, sticky="ew", pady=(7, 0))
+        preset_row.grid_columnconfigure(0, weight=1)
+        preset_row.grid_columnconfigure(1, weight=1)
+
+        self.btn_save_preset = ctk.CTkButton(
+            preset_row,
+            text="保存方案",
+            height=26,
+            font=(FONT_FAMILY, 10),
+            fg_color=BG_CARD_HOVER,
+            hover_color="#252E3F",
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_SECONDARY,
+            corner_radius=7,
+            command=self._export_binding_preset_clicked,
+        )
+        self.btn_save_preset.grid(row=0, column=0, sticky="ew", padx=(0, 3))
+
+        self.btn_load_preset = ctk.CTkButton(
+            preset_row,
+            text="导入方案",
+            height=26,
+            font=(FONT_FAMILY, 10),
+            fg_color=BG_CARD_HOVER,
+            hover_color="#252E3F",
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_SECONDARY,
+            corner_radius=7,
+            command=self._import_binding_preset_clicked,
+        )
+        self.btn_load_preset.grid(row=0, column=1, sticky="ew", padx=(3, 0))
+
         # ---- Right 3/4: Skin Pool Grid ----
         self.skin_panel = ctk.CTkFrame(
             workspace,
@@ -2809,6 +2844,91 @@ class BazaarSkinLiteApp(
             spinner_title=spin_title,
             spinner_subtitle=spin_sub,
         )
+
+    def _export_binding_preset_clicked(self) -> None:
+        if self.busy:
+            return
+        from datetime import datetime as _dt
+        from core.paths import data_root as _data_root
+
+        default_dir = _data_root() / "presets"
+        default_dir.mkdir(parents=True, exist_ok=True)
+        default_name = f"皮肤绑定方案-{_dt.now().strftime('%Y%m%d')}.json"
+        dest = filedialog.asksaveasfilename(
+            parent=self,
+            title="保存皮肤绑定方案（含绑定关系与立绘位置）",
+            initialdir=str(default_dir),
+            initialfile=default_name,
+            defaultextension=".json",
+            filetypes=[("皮肤绑定方案 JSON", "*.json")],
+        )
+        if not dest:
+            return
+        try:
+            summary = self.service.export_binding_preset(Path(dest))
+        except Exception as err:
+            messagebox.showerror("保存方案失败", str(err), parent=self)
+            return
+        self.status_label.configure(
+            text=f"已保存绑定方案：{summary['binding_count']} 个槽位",
+            text_color=TAG_DEPLOYED_TEXT,
+        )
+        messagebox.showinfo(
+            "保存方案成功",
+            f"已导出 {summary['binding_count']} 个绑定槽位、{summary['custom_slot_count']} 个自定义皮肤槽"
+            f"与 {summary['placement_count']} 套立绘配置至：\n{summary['path']}",
+            parent=self,
+        )
+
+    def _import_binding_preset_clicked(self) -> None:
+        if self.busy:
+            return
+        from core.paths import data_root as _data_root
+
+        default_dir = _data_root() / "presets"
+        src = filedialog.askopenfilename(
+            parent=self,
+            title="导入皮肤绑定方案（一键恢复绑定与立绘位置）",
+            initialdir=str(default_dir) if default_dir.is_dir() else str(_data_root()),
+            filetypes=[("皮肤绑定方案 JSON", "*.json")],
+        )
+        if not src:
+            return
+        try:
+            report = self.service.import_binding_preset(
+                Path(src),
+                apply_placements=True,
+                replace_existing=True,
+            )
+        except Exception as err:
+            messagebox.showerror("导入方案失败", str(err), parent=self)
+            return
+        self._reload_pack_assignments_in_place()
+        self._render_all_hero_slots()
+        self._sync_skin_grid()
+        self._update_buttons()
+        self.refresh_async()
+
+        missing = report.get("missing") or []
+        lines = [
+            f"方案：{report['preset_name']}",
+            f"已恢复绑定：{report['applied_count']} / {report['total_bindings']} 个槽位",
+            f"已恢复立绘配置：{report['restored_placements']} 套皮肤",
+        ]
+        if missing:
+            lines.append("")
+            lines.append(f"以下 {len(missing)} 个皮肤在当前皮肤库中未找到（下载导入后可再次导入本方案）：")
+            for m in missing[:10]:
+                lines.append(f"• {m.get('slot_display')} ← {m.get('pack_name')}")
+            if len(missing) > 10:
+                lines.append(f"…等共 {len(missing)} 项")
+        lines.append("")
+        lines.append("请关闭游戏后点击「一键安装」使绑定生效。")
+        self.status_label.configure(
+            text=f"已导入方案：{report['applied_count']} 槽（点击「一键安装」生效）",
+            text_color=TAG_WARN_TEXT if missing else TAG_DEPLOYED_TEXT,
+        )
+        messagebox.showinfo("导入方案完成", "\n".join(lines), parent=self)
 
     def _undeploy_clicked(self) -> None:
         if self.busy:

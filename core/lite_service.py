@@ -17,6 +17,65 @@ from pathlib import Path
 import platform
 
 _SPINE_PREVIEW_LOCK = threading.Lock()
+_TRIGGER_DLL_SHA_CACHE: dict[str, tuple[int, int, str]] = {}
+
+
+def _cached_sha256_file(path: Path) -> str:
+    """Return SHA-256 hex digest cached by (resolved path, mtime_ns, size)."""
+    key = str(path.resolve()).casefold()
+    st = path.stat()
+    sig = (int(st.st_mtime_ns), int(st.st_size))
+    cached = _TRIGGER_DLL_SHA_CACHE.get(key)
+    if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+        return cached[2]
+    digest = sha256_file(path)
+    _TRIGGER_DLL_SHA_CACHE[key] = (sig[0], sig[1], digest)
+    return digest
+
+
+def _parse_live_portrait_rules_from_cfg(cfg_path: Path) -> dict[str, dict]:
+    """Parse existing @live_portrait.<prefix>=... entries for fast incremental hot-sync."""
+    rules: dict[str, dict] = {}
+    if not cfg_path.is_file():
+        return rules
+    try:
+        text = cfg_path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return rules
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("@live_portrait.") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        pfx = k[len("@live_portrait.") :].strip()
+        parts = v.split("|")
+        if not pfx or len(parts) < 8:
+            continue
+        try:
+            skel_dir = parts[0].strip()
+            anim = parts[1].strip() or "Idle"
+            rx_norm = float(parts[2])
+            ry_norm = float(parts[3])
+            ppu_norm = float(parts[4])
+            ox = float(parts[5])
+            oy = float(parts[6])
+            sc = float(parts[7])
+            hide_slots = [s.strip() for s in (parts[8].split(",") if len(parts) > 8 else []) if s.strip()]
+        except (TypeError, ValueError):
+            continue
+        if skel_dir and ppu_norm > 1e-6:
+            rules[pfx] = {
+                "skel_dir": skel_dir,
+                "animation": anim,
+                "rx_norm": rx_norm,
+                "ry_norm": ry_norm,
+                "ppu_norm": ppu_norm,
+                "offset_x": ox,
+                "offset_y": oy,
+                "scale": sc,
+                "hide_slots": hide_slots,
+            }
+    return rules
 
 from adapter_registry import AdapterRecord, AdapterRegistry
 from app_logging import get_logger, translate_runtime_warning
@@ -1723,8 +1782,17 @@ class LiteSkinService:
                 encoding="utf-8",
             )
 
-    def sync_live_trigger_config(self) -> bool:
+    def sync_live_trigger_config(
+        self,
+        *,
+        changed_pack_id: str | None = None,
+        portrait_changed: bool = False,
+    ) -> bool:
         """Hot-sync bazaar-spine-triggers.cfg for currently deployed Spine skins.
+
+        Reuses existing valid ``@live_portrait.<prefix>`` entries from the live cfg
+        for unchanged packs so hot-syncing completes in milliseconds instead of
+        re-running camera alignment for every installed skin.
 
         Returns True when the live game config was updated AND the deployed
         BazaarSpineTrigger.dll is up to date (hot-reloads within ~1s in-game).
@@ -1750,6 +1818,9 @@ class LiteSkinService:
         config_dest = (
             game_dir / "BepInEx" / "config" / SPINE_TRIGGER_CONFIG_FILENAME
         )
+
+        existing_live_rules = _parse_live_portrait_rules_from_cfg(config_dest)
+        changed_pid_cf = str(changed_pack_id or "").strip().casefold()
 
         workspaces = self._load_workspaces()
         ws_by_id = {pid.casefold(): ws for pid, ws in workspaces.items()}
@@ -1812,7 +1883,23 @@ class LiteSkinService:
                 del scene_rules[k]
             for sk, scfg in normalize_scene_placements(anim.get("scene_placements")).items():
                 scene_rules[(pfx, sk)] = scfg
+
             deployed_dir = Path(str(p.get("path") or ""))
+            existing_lp = existing_live_rules.get(pfx)
+            must_recompute_lp = (
+                existing_lp is None
+                or not Path(str(existing_lp.get("skel_dir") or "")).is_dir()
+                or (
+                    bool(changed_pid_cf)
+                    and pid.casefold() == changed_pid_cf
+                    and bool(portrait_changed)
+                )
+            )
+            if not must_recompute_lp and existing_lp is not None:
+                # Fast path: reuse existing @live_portrait rule verbatim (0ms)
+                live_portrait_rules[pfx] = dict(existing_lp)
+                continue
+
             pa = ws.state.get("portrait_animation")
             has_pa = isinstance(pa, dict) and bool(pa.get("file"))
             # Legacy low-FPS sprite-sheet portraits (@portrait_anim) are retired in v3.1.0;
@@ -1840,11 +1927,11 @@ class LiteSkinService:
         if not active_prefixes and not portrait_anim_rules and not live_portrait_rules:
             return False
 
-        # Ensure trigger DLL is up to date when game is closed
+        # Ensure trigger DLL is up to date when game is closed (mtime-cached SHA-256)
         plugin_current = False
         if DEFAULT_SPINE_TRIGGER_DLL.is_file():
-            bundled_sha = sha256_file(DEFAULT_SPINE_TRIGGER_DLL)
-            if plugin_dest.is_file() and sha256_file(plugin_dest) == bundled_sha:
+            bundled_sha = _cached_sha256_file(DEFAULT_SPINE_TRIGGER_DLL)
+            if plugin_dest.is_file() and _cached_sha256_file(plugin_dest) == bundled_sha:
                 plugin_current = True
             elif not is_game_running():
                 try:
@@ -2041,7 +2128,10 @@ class LiteSkinService:
         is_deployed = pack_id.casefold() in deployed_map
         portrait_live_applicable = bool(portrait_changed and use_live_portrait)
         live_synced = (
-            self.sync_live_trigger_config()
+            self.sync_live_trigger_config(
+                changed_pack_id=pack_id,
+                portrait_changed=portrait_changed,
+            )
             if (is_deployed and (runtime_changed or scene_placements is not None or portrait_live_applicable))
             else False
         )
@@ -2625,6 +2715,265 @@ class LiteSkinService:
         ws.build_pack()
         self.invalidate_pack_cache(pack_id, workspace_dir=ws.directory, invalidate_voices=True)
         return self.get_skin_voices(pack_id)
+
+    # ---- Binding Preset Save & One-Click Import --------------------------
+
+    def export_binding_preset(
+        self,
+        dest_path: Path,
+        *,
+        name: str = "",
+        include_placements: bool = True,
+    ) -> dict:
+        """Export current slot bindings, custom skin slots, and optional placements to JSON."""
+        try:
+            from updater import APP_VERSION
+        except ImportError:
+            try:
+                from core.updater import APP_VERSION
+            except ImportError:
+                APP_VERSION = ""
+
+        out_path = Path(dest_path)
+        preset_name = str(name or "").strip() or out_path.stem or "皮肤绑定方案"
+        workspaces = self._load_workspaces()
+        bindings: list[dict] = []
+        placements: dict[str, dict] = {}
+        seen_pids: set[str] = set()
+
+        for aid, pid in self.enabled_slot_assignments():
+            ws = workspaces.get(pid)
+            pack_meta = (ws.state.get("pack") or {}) if ws is not None else {}
+            pack_name = str(pack_meta.get("name") or pid).strip()
+            zip_sha = str((ws.state.get("source_zip_sha256") or "") if ws is not None else "").strip().lower()
+            bindings.append(
+                {
+                    "adapter_id": aid,
+                    "slot_display": self.slot_display_name(aid),
+                    "pack_id": pid,
+                    "pack_name": pack_name,
+                    "source_zip_sha256": zip_sha,
+                }
+            )
+            if include_placements and ws is not None and pid not in seen_pids:
+                seen_pids.add(pid)
+                entry: dict = {}
+                anim = ws.state.get("animation") or {}
+                if anim.get("mode") == "spine" and anim.get("files"):
+                    if isinstance(anim.get("placement"), dict):
+                        entry["spine"] = dict(anim["placement"])
+                    if isinstance(anim.get("hero_placements"), dict) and anim["hero_placements"]:
+                        entry["hero_placements"] = {
+                            str(k): dict(v)
+                            for k, v in anim["hero_placements"].items()
+                            if isinstance(v, dict)
+                        }
+                    norm_scenes = normalize_scene_placements(anim.get("scene_placements"))
+                    if norm_scenes:
+                        entry["scene_placements"] = norm_scenes
+                transforms = ws.state.get("lite_transforms") or {}
+                if isinstance(transforms.get("portrait_gameplay"), dict):
+                    entry["portrait"] = dict(transforms["portrait_gameplay"])
+                if isinstance(transforms.get("standing_overlay"), dict):
+                    entry["standing"] = dict(transforms["standing_overlay"])
+                if entry:
+                    placements[pid] = entry
+
+        payload = {
+            "schema_version": 1,
+            "format": "bazaar-skin-lite-binding-preset",
+            "name": preset_name,
+            "exported_at": datetime.now(timezone.utc).isoformat(),
+            "app_version": APP_VERSION,
+            "custom_skin_slots": list(self._settings.get("custom_skin_slots") or []),
+            "settings": {
+                "pvp_player_only": bool(self.pvp_player_only),
+                "scene_auto_normalize": bool(self.scene_auto_normalize),
+                "live_portrait_enabled": bool(self.live_portrait_enabled),
+            },
+            "bindings": bindings,
+            "placements": placements,
+        }
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(out_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        return {
+            "path": str(out_path.resolve()),
+            "name": preset_name,
+            "binding_count": len(bindings),
+            "custom_slot_count": len(payload["custom_skin_slots"]),
+            "placement_count": len(placements),
+        }
+
+    def import_binding_preset(
+        self,
+        src_path: Path,
+        *,
+        apply_placements: bool = True,
+        replace_existing: bool = True,
+    ) -> dict:
+        """Import a binding preset JSON, matching local packs by id -> sha256 -> name."""
+        in_path = Path(src_path)
+        if not in_path.is_file():
+            raise FileNotFoundError(f"找不到方案文件：{in_path}")
+        try:
+            payload = json.loads(in_path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"方案文件格式无效：{exc}") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("bindings"), list):
+            raise ValueError("方案文件缺少有效的 bindings 列表。")
+        fmt = str(payload.get("format") or "").strip()
+        if fmt and fmt != "bazaar-skin-lite-binding-preset":
+            raise ValueError(f"不支持的方案格式：{fmt}")
+
+        workspaces = self._load_workspaces()
+        by_id: dict[str, str] = {}
+        by_sha: dict[str, str] = {}
+        by_name: dict[str, str] = {}
+        for pid, ws in workspaces.items():
+            by_id[pid.casefold()] = pid
+            sha = str(ws.state.get("source_zip_sha256") or "").strip().lower()
+            if sha and sha not in by_sha:
+                by_sha[sha] = pid
+            pname = str((ws.state.get("pack") or {}).get("name") or "").strip().casefold()
+            if pname and pname not in by_name:
+                by_name[pname] = pid
+
+        # Restore custom skin slots
+        existing_custom = list(self._settings.get("custom_skin_slots") or [])
+        existing_custom_cf = {str(s).casefold() for s in existing_custom}
+        added_slots: list[str] = []
+        for raw_slot in payload.get("custom_skin_slots") or []:
+            slot_id = str(raw_slot or "").strip()
+            if not slot_id or is_default_adapter_id(slot_id):
+                continue
+            if slot_id.casefold() not in existing_custom_cf:
+                existing_custom.append(slot_id)
+                existing_custom_cf.add(slot_id.casefold())
+                added_slots.append(slot_id)
+
+        new_enabled: dict[str, str] = (
+            {} if replace_existing else dict(self._settings.get("enabled_packs") or {})
+        )
+        raw_bindings = payload.get("bindings") or []
+        raw_placements = payload.get("placements") if isinstance(payload.get("placements"), dict) else {}
+
+        applied_count = 0
+        restored_placements = 0
+        missing: list[dict] = []
+        touched_pids: set[str] = set()
+
+        for item in raw_bindings:
+            if not isinstance(item, dict):
+                continue
+            aid = str(item.get("adapter_id") or "").strip()
+            orig_pid = str(item.get("pack_id") or "").strip()
+            orig_name = str(item.get("pack_name") or orig_pid).strip()
+            orig_sha = str(item.get("source_zip_sha256") or "").strip().lower()
+            if not aid:
+                continue
+
+            matched_pid = (
+                by_id.get(orig_pid.casefold())
+                or (by_sha.get(orig_sha) if orig_sha else None)
+                or (by_name.get(orig_name.casefold()) if orig_name else None)
+            )
+            if not matched_pid:
+                missing.append(
+                    {
+                        "adapter_id": aid,
+                        "slot_display": str(item.get("slot_display") or self.slot_display_name(aid)),
+                        "pack_id": orig_pid,
+                        "pack_name": orig_name,
+                    }
+                )
+                continue
+
+            # Only accept valid known or dynamic adapter ids recognized by registry
+            if self._registry.find_by_id(aid) is None:
+                missing.append(
+                    {
+                        "adapter_id": aid,
+                        "slot_display": str(item.get("slot_display") or aid),
+                        "pack_id": orig_pid,
+                        "pack_name": orig_name,
+                    }
+                )
+                continue
+
+            # Ensure non-default target slot is registered so UI displays it immediately
+            if not is_default_adapter_id(aid) and aid.casefold() not in existing_custom_cf:
+                existing_custom.append(aid)
+                existing_custom_cf.add(aid.casefold())
+                added_slots.append(aid)
+
+            new_enabled[aid] = matched_pid
+            applied_count += 1
+
+            if apply_placements and matched_pid not in touched_pids:
+                p_cfg = raw_placements.get(orig_pid) or raw_placements.get(matched_pid)
+                ws = workspaces.get(matched_pid)
+                if isinstance(p_cfg, dict) and ws is not None:
+                    ws_changed = False
+                    anim = dict(ws.state.get("animation") or {})
+                    if anim.get("mode") == "spine" and anim.get("files"):
+                        if isinstance(p_cfg.get("spine"), dict):
+                            cur_plc = dict(anim.get("placement") or {})
+                            cur_plc.update(p_cfg["spine"])
+                            anim["placement"] = cur_plc
+                            ws_changed = True
+                        if isinstance(p_cfg.get("hero_placements"), dict):
+                            cur_hp = dict(anim.get("hero_placements") or {})
+                            for hk, hv in p_cfg["hero_placements"].items():
+                                if isinstance(hv, dict):
+                                    cur_hp[str(hk)] = dict(hv)
+                            anim["hero_placements"] = cur_hp
+                            ws_changed = True
+                        if "scene_placements" in p_cfg:
+                            norm_sc = normalize_scene_placements(p_cfg.get("scene_placements"))
+                            if norm_sc:
+                                anim["scene_placements"] = norm_sc
+                            else:
+                                anim.pop("scene_placements", None)
+                            ws_changed = True
+                        if ws_changed:
+                            ws.state["animation"] = anim
+                    transforms = dict(ws.state.get("lite_transforms") or {})
+                    if isinstance(p_cfg.get("portrait"), dict):
+                        transforms["portrait_gameplay"] = dict(p_cfg["portrait"])
+                        ws_changed = True
+                    if isinstance(p_cfg.get("standing"), dict):
+                        transforms["standing_overlay"] = dict(p_cfg["standing"])
+                        ws_changed = True
+                    if ws_changed:
+                        ws.state["lite_transforms"] = transforms
+                        ws.state["lite_settings_dirty"] = True
+                        ws.save()
+                        self._sync_workspace_manifest_placement(ws)
+                        self.invalidate_pack_cache(
+                            matched_pid,
+                            workspace_dir=ws.directory,
+                            invalidate_voices=False,
+                        )
+                        touched_pids.add(matched_pid)
+                        restored_placements += 1
+
+        self._settings["custom_skin_slots"] = existing_custom
+        self._settings["enabled_packs"] = new_enabled
+        raw_settings = payload.get("settings")
+        if isinstance(raw_settings, dict):
+            for key in ("pvp_player_only", "scene_auto_normalize", "live_portrait_enabled"):
+                if key in raw_settings:
+                    self._settings[key] = bool(raw_settings[key])
+        self.save_settings()
+
+        return {
+            "preset_name": str(payload.get("name") or in_path.stem),
+            "total_bindings": len(raw_bindings),
+            "applied_count": applied_count,
+            "restored_placements": restored_placements,
+            "added_slots": added_slots,
+            "missing": missing,
+        }
 
     # ---- Deploy & Restore ------------------------------------------------
 

@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Unit tests for v3.2.5 fixes: orphan mod cleanup, fast hot-sync, and binding presets."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+if str(ROOT / "core") not in sys.path:
+    sys.path.insert(0, str(ROOT / "core"))
+
+import bazaar_skin_manager as bsm  # noqa: E402
+import lite_service as ls  # noqa: E402
+import portrait_3d_generator as p3d  # noqa: E402
+import updater as upd  # noqa: E402
+from mod_studio_core import StudioWorkspace  # noqa: E402
+
+
+class TestOrphanModCleanup(unittest.TestCase):
+    def test_prune_orphan_mod_dirs_keeps_active_orig_spine_and_unrelated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mods_dir = Path(tmp) / "mods"
+            mods_dir.mkdir(parents=True)
+
+            active_dir = mods_dir / "local.vanessa.active"
+            active_dir.mkdir()
+            (active_dir / "mod.json").write_text("{}", encoding="utf-8")
+
+            stale_managed = mods_dir / "local.arknights.siege2.stale"
+            stale_managed.mkdir()
+            (stale_managed / "mod.json").write_text("{}", encoding="utf-8")
+
+            stale_incbak = mods_dir / ".local.vanessa.incbak-123456"
+            stale_incbak.mkdir()
+
+            orig_spine = mods_dir / "_orig_spine"
+            orig_spine.mkdir()
+            (orig_spine / "keep.txt").write_text("keep", encoding="utf-8")
+
+            unrelated = mods_dir / "my_custom_notes"
+            unrelated.mkdir()
+            (unrelated / "readme.txt").write_text("keep", encoding="utf-8")
+
+            with patch.object(bsm, "mods_root", return_value=mods_dir):
+                removed = bsm._prune_orphan_mod_dirs({str(active_dir.resolve()).casefold()})
+
+            removed_names = {p.name for p in removed}
+            self.assertEqual(removed_names, {"local.arknights.siege2.stale", ".local.vanessa.incbak-123456"})
+            self.assertTrue(active_dir.is_dir())
+            self.assertTrue(orig_spine.is_dir())
+            self.assertTrue(unrelated.is_dir())
+            self.assertFalse(stale_managed.exists())
+            self.assertFalse(stale_incbak.exists())
+
+
+class TestFastHotSync(unittest.TestCase):
+    def test_sync_live_trigger_config_reuses_existing_live_portrait_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            game_dir = Path(tmp) / "game"
+            (data_dir / "workspaces").mkdir(parents=True)
+            (data_dir / "mods").mkdir(parents=True)
+            (data_dir / "manager").mkdir(parents=True)
+            cfg_dir = game_dir / "BepInEx" / "config"
+            cfg_dir.mkdir(parents=True)
+            plugin_dir = game_dir / "BepInEx" / "plugins" / "BazaarSkinManagerRuntime"
+            plugin_dir.mkdir(parents=True)
+
+            # Create two minimal Spine workspaces and deployed pack dirs
+            for pid, pfx, hero, skin, aid in (
+                ("pack.van.one", "Skin_VAN_01a", "Vanessa", "Skin_VAN_01/A", "vanessa-default"),
+                ("pack.mak.two", "Skin_MAK_01a", "Mak", "Skin_MAK_01/A", "mak-default"),
+            ):
+                ws = StudioWorkspace.create(pid, root=data_dir / "workspaces", name=pid, hero=hero, skin=skin)
+                anim_dir = ws.directory / "animation"
+                anim_dir.mkdir(parents=True, exist_ok=True)
+                (anim_dir / "c.json").write_text('{"skeleton":{"spine":"4.2.43"}}', encoding="utf-8")
+                (anim_dir / "c.atlas").write_text("c.png\n", encoding="utf-8")
+                (anim_dir / "c.png").write_bytes(b"png")
+                ws.state["animation"] = {
+                    "mode": "spine",
+                    "files": ["animation/c.json", "animation/c.atlas", "animation/c.png"],
+                    "placement": {"animation": "idle", "root_x_offset": 0.0, "root_y_offset": 0.0, "scale_multiplier": 1.0},
+                    "scene_placements": {"EndOfGameScreen": {"offset_x": 100.0, "offset_y": -50.0, "scale_multiplier": 1.2}},
+                }
+                ws.save()
+
+                dep_anim = data_dir / "mods" / pid / "animation"
+                dep_anim.mkdir(parents=True, exist_ok=True)
+
+            # Pre-seed existing bazaar-spine-triggers.cfg with valid @live_portrait rules
+            van_anim = (data_dir / "mods" / "pack.van.one" / "animation").resolve()
+            mak_anim = (data_dir / "mods" / "pack.mak.two" / "animation").resolve()
+            cfg_path = cfg_dir / bsm.SPINE_TRIGGER_CONFIG_FILENAME
+            cfg_path.write_text(
+                f"@live_portrait.Skin_VAN_01a={van_anim}|Idle|0.500000|0.800000|0.00250000|0.0|0.0|1.000|\n"
+                f"@live_portrait.Skin_MAK_01a={mak_anim}|Idle|0.500000|0.800000|0.00250000|0.0|0.0|1.000|\n",
+                encoding="utf-8",
+            )
+
+            record = {
+                "game": {"game_dir": str(game_dir)},
+                "packs": [
+                    {
+                        "id": "pack.van.one",
+                        "source_pack": {"id": "pack.van.one"},
+                        "target": {"hero": "Vanessa", "skin": "Skin_VAN_01/A"},
+                        "path": str(data_dir / "mods" / "pack.van.one"),
+                    },
+                    {
+                        "id": "pack.mak.two",
+                        "source_pack": {"id": "pack.mak.two"},
+                        "target": {"hero": "Mak", "skin": "Skin_MAK_01/A"},
+                        "path": str(data_dir / "mods" / "pack.mak.two"),
+                    },
+                ],
+                "spine_replacements": [
+                    {"adapter_id": "vanessa-default", "target": {"hero": "Vanessa", "skin": "Skin_VAN_01/A", "prefix": "Skin_VAN_01a"}},
+                    {"adapter_id": "mak-default", "target": {"hero": "Mak", "skin": "Skin_MAK_01/A", "prefix": "Skin_MAK_01a"}},
+                ],
+            }
+            (data_dir / "manager" / "install-manifest.json").write_text(json.dumps(record), encoding="utf-8")
+
+            with patch.object(ls, "workspaces_root", return_value=data_dir / "workspaces"), \
+                 patch.object(ls, "settings_path", return_value=data_dir / "settings.json"), \
+                 patch.object(ls, "manager_root", return_value=data_dir / "manager"), \
+                 patch.object(ls, "mods_root", return_value=data_dir / "mods"), \
+                 patch.object(ls, "existing_install_record", return_value=record), \
+                 patch.object(ls, "is_game_running", return_value=True), \
+                 patch.object(p3d, "compute_live_portrait_rule", side_effect=AssertionError("Must not recompute unchanged portraits")) as mock_lp:
+                svc = ls.LiteSkinService()
+                svc.sync_live_trigger_config(changed_pack_id="pack.van.one", portrait_changed=False)
+                self.assertEqual(mock_lp.call_count, 0)
+
+            updated_cfg = cfg_path.read_text(encoding="utf-8")
+            self.assertIn("@live_portrait.Skin_VAN_01a=", updated_cfg)
+            self.assertIn("@live_portrait.Skin_MAK_01a=", updated_cfg)
+            self.assertIn("@scene.Skin_VAN_01a.EndOfGameScreen=100.0,-50.0,1.200", updated_cfg)
+
+
+class TestBindingPresets(unittest.TestCase):
+    def test_export_and_import_binding_preset_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            ws_root = data_dir / "workspaces"
+            ws_root.mkdir(parents=True)
+            preset_path = Path(tmp) / "preset.json"
+
+            ws_van = StudioWorkspace.create("pack.ines", root=ws_root, name="伊内丝", hero="Vanessa", skin="Skin_VAN_01/A")
+            ws_van.state["source_zip_sha256"] = "abcdef123456"
+            ws_van.state["animation"] = {
+                "mode": "spine",
+                "files": ["animation/c.json"],
+                "placement": {"animation": "idle", "root_x_offset": 120.0, "root_y_offset": -80.0, "scale_multiplier": 1.6},
+                "scene_placements": {"EndOfGameScreen": {"offset_x": 850.0, "offset_y": 20.0, "scale_multiplier": 2.1}},
+            }
+            ws_van.state["lite_transforms"] = {"portrait_gameplay": {"offset_x": 15.0, "offset_y": -10.0, "scale": 1.25, "pop_out_top": True}}
+            ws_van.save()
+
+            with patch.object(ls, "workspaces_root", return_value=ws_root), \
+                 patch.object(ls, "settings_path", return_value=data_dir / "settings.json"), \
+                 patch.object(ls, "manager_root", return_value=data_dir / "manager"), \
+                 patch.object(ls, "mods_root", return_value=data_dir / "mods"):
+                svc = ls.LiteSkinService()
+                svc.add_custom_skin_slot("vanessa-skin_van_20a")
+                svc._settings["enabled_packs"] = {
+                    "vanessa-skin_van_20a": "pack.ines",
+                    "mak-default": "pack.missing_one",
+                }
+                svc._settings["pvp_player_only"] = True
+                svc.save_settings()
+
+                # Also create a real missing pack entry in preset JSON
+                summary = svc.export_binding_preset(preset_path, name="我的配置")
+                self.assertEqual(summary["binding_count"], 2)
+                self.assertEqual(summary["placement_count"], 1)
+
+                # Reset service state & change pack placement to verify restoration
+                ws_van.state["animation"]["placement"]["root_x_offset"] = 0.0
+                ws_van.state["animation"]["scene_placements"] = {}
+                ws_van.save()
+                svc.invalidate_pack_cache("pack.ines", workspace_dir=ws_van.directory)
+                svc._settings["custom_skin_slots"] = []
+                svc._settings["enabled_packs"] = {}
+                svc.save_settings()
+
+                report = svc.import_binding_preset(preset_path, apply_placements=True, replace_existing=True)
+                self.assertEqual(report["preset_name"], "我的配置")
+                self.assertEqual(report["applied_count"], 1)
+                self.assertEqual(report["restored_placements"], 1)
+                self.assertEqual(len(report["missing"]), 1)
+                self.assertEqual(report["missing"][0]["pack_id"], "pack.missing_one")
+                self.assertIn("vanessa-skin_van_20a", svc._settings["custom_skin_slots"])
+                self.assertEqual(svc._settings["enabled_packs"]["vanessa-skin_van_20a"], "pack.ines")
+
+                reloaded = StudioWorkspace.load(ws_van.directory)
+                self.assertAlmostEqual(reloaded.state["animation"]["placement"]["root_x_offset"], 120.0, places=1)
+                self.assertAlmostEqual(
+                    reloaded.state["animation"]["scene_placements"]["EndOfGameScreen"]["offset_x"],
+                    850.0,
+                    places=1,
+                )
+                self.assertTrue(reloaded.state["lite_settings_dirty"])
+                self.assertEqual(upd.APP_VERSION, "3.2.5")
+
+
+if __name__ == "__main__":
+    unittest.main()
