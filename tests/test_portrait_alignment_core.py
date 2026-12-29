@@ -572,7 +572,30 @@ class TestLiteServiceAlignmentFixes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 svc.save_skin_placement("test.scale.bounds", standing={"offset_x": 0.0, "offset_y": 0.0, "scale": 0.14})
             with self.assertRaises(ValueError):
-                svc.save_skin_placement("test.scale.bounds", portrait={"offset_x": 0.0, "offset_y": 0.0, "scale": 3.51})
+                svc.save_skin_placement("test.scale.bounds", portrait={"offset_x": 0.0, "offset_y": 0.0, "scale": 5.01})
+
+            # Expanded bounds: Spine ±2500 / 5.0x, scene offsets ±2500 / 5.0x, portrait/standing ±1500 / 5.0x
+            res_exp = svc.save_skin_placement(
+                "test.scale.bounds",
+                spine={"root_x_offset": 1800.0, "root_y_offset": -1600.0, "scale_multiplier": 4.8},
+                scene_placements={"EndOfGameScreen": {"offset_x": 1200.0, "offset_y": -900.0, "scale_multiplier": 4.5}},
+                portrait={"offset_x": 1200.0, "offset_y": -1100.0, "scale": 5.0},
+                standing={"offset_x": -1200.0, "offset_y": 1100.0, "scale": 5.0},
+            )
+            self.assertAlmostEqual(res_exp["spine"]["root_x_offset"], 1800.0, places=1)
+            self.assertAlmostEqual(res_exp["spine"]["root_y_offset"], -1600.0, places=1)
+            self.assertAlmostEqual(res_exp["spine"]["scale_multiplier"], 4.8, places=3)
+            self.assertAlmostEqual(res_exp["scene_placements"]["EndOfGameScreen"]["offset_x"], 1200.0, places=1)
+            self.assertAlmostEqual(res_exp["scene_placements"]["EndOfGameScreen"]["offset_y"], -900.0, places=1)
+            self.assertAlmostEqual(res_exp["scene_placements"]["EndOfGameScreen"]["scale_multiplier"], 4.5, places=3)
+            self.assertAlmostEqual(res_exp["portrait"]["offset_x"], 1200.0, places=1)
+            self.assertAlmostEqual(res_exp["portrait"]["scale"], 5.0, places=3)
+            self.assertAlmostEqual(res_exp["standing"]["offset_x"], -1200.0, places=1)
+            self.assertAlmostEqual(res_exp["standing"]["scale"], 5.0, places=3)
+
+            import core.updater as updater_mod
+            self.assertEqual(updater_mod.APP_VERSION, "3.2.3")
+            self.assertEqual(updater_mod.GITHUB_REPO, "linzihong594/bazaar-skin-manager-lite")
 
     def test_r7b_and_r1_prepare_spine_preview_uses_converted_dir_and_scene_metrics(self) -> None:
         ws = self._create_spine_workspace("test.spine38.preview", spine_version="3.8.99")

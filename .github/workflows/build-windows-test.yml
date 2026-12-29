@@ -1,4 +1,4 @@
-name: Build Windows Test Release
+name: Build Windows Release
 
 on:
   push:
@@ -30,6 +30,16 @@ jobs:
           .\.venv\Scripts\python.exe -m pip install --upgrade pip
           .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
+      - name: Read app version
+        id: meta
+        run: |
+          $version = (& .\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, 'core'); import updater; print(updater.APP_VERSION)").Trim()
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw "Failed to read APP_VERSION from core/updater.py"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+          Write-Host "Detected APP_VERSION=$version"
+
       - name: Run performance and portrait alignment tests
         run: |
           .\.venv\Scripts\python.exe -m unittest `
@@ -46,65 +56,81 @@ jobs:
 
       - name: Build onedir and onefile packages
         run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $baseName = "BazaarSkinManagerLite-v$version"
+          $onedirPath = "dist\$baseName"
+          $onedirExe = "$onedirPath\$baseName.exe"
+          $onedirZip = "dist\$baseName-win-x64-onedir.zip"
+          $onefileExe = "dist\$baseName.exe"
+
           .\build_exe.ps1 -OneDir
-          if (-not (Test-Path -LiteralPath "dist\BazaarSkinManagerLite-v3.2.2\BazaarSkinManagerLite-v3.2.2.exe")) {
-            throw "Missing onedir executable."
+          if (-not (Test-Path -LiteralPath $onedirExe)) {
+            throw "Missing onedir executable: $onedirExe"
           }
-          Compress-Archive -Path "dist\BazaarSkinManagerLite-v3.2.2" `
-            -DestinationPath "dist\BazaarSkinManagerLite-v3.2.2-perf-win-x64-onedir.zip" -Force
+          Compress-Archive -Path $onedirPath -DestinationPath $onedirZip -Force
 
           .\build_exe.ps1 -PackageMode onefile
-          if (-not (Test-Path -LiteralPath "dist\BazaarSkinManagerLite-v3.2.2.exe")) {
-            throw "Missing onefile executable."
+          if (-not (Test-Path -LiteralPath $onefileExe)) {
+            throw "Missing onefile executable: $onefileExe"
           }
 
-          $files = @(
-            "dist\BazaarSkinManagerLite-v3.2.2-perf-win-x64-onedir.zip",
-            "dist\BazaarSkinManagerLite-v3.2.2.exe"
-          )
-          $lines = foreach ($f in $files) {
-            $item = Get-Item -LiteralPath $f
-            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLowerInvariant()
-            $sizeMb = [math]::Round($item.Length / 1MB, 2)
-            "$hash  $($item.Name)  ($sizeMb MB)"
-          }
-          $lines | Set-Content -LiteralPath "dist\SHA256SUMS.txt" -Encoding UTF8
+          $exeSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $onefileExe).Hash.ToLowerInvariant()
+          $zipSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $onedirZip).Hash.ToLowerInvariant()
+          $exeMb = [math]::Round((Get-Item -LiteralPath $onefileExe).Length / 1MB, 2)
+          $zipMb = [math]::Round((Get-Item -LiteralPath $onedirZip).Length / 1MB, 2)
+
+          "exe_sha=$exeSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+          "zip_sha=$zipSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+
+          @(
+            "$zipSha  $baseName-win-x64-onedir.zip  ($zipMb MB)",
+            "$exeSha  $baseName.exe  ($exeMb MB)"
+          ) | Set-Content -LiteralPath "dist\SHA256SUMS.txt" -Encoding UTF8
           Get-Content -LiteralPath "dist\SHA256SUMS.txt"
+        id: build
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: BazaarSkinManagerLite-v3.2.2-perf-windows
+          name: BazaarSkinManagerLite-v${{ steps.meta.outputs.version }}-windows
           path: |
-            dist\BazaarSkinManagerLite-v3.2.2-perf-win-x64-onedir.zip
-            dist\BazaarSkinManagerLite-v3.2.2.exe
+            dist\BazaarSkinManagerLite-v${{ steps.meta.outputs.version }}-win-x64-onedir.zip
+            dist\BazaarSkinManagerLite-v${{ steps.meta.outputs.version }}.exe
             dist\SHA256SUMS.txt
 
-      - name: Publish prerelease to GitHub Releases
+      - name: Publish release to GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "v3.2.2-perf-test"
-          $title = "BazaarSkinManagerLite v3.2.2 Perf + Portrait Alignment Test"
+          $version = "${{ steps.meta.outputs.version }}"
+          $tag = "v$version"
+          $baseName = "BazaarSkinManagerLite-v$version"
+          $onedirZip = "dist\$baseName-win-x64-onedir.zip"
+          $onefileExe = "dist\$baseName.exe"
+          $exeSha = "${{ steps.build.outputs.exe_sha }}"
+          $zipSha = "${{ steps.build.outputs.zip_sha }}"
+          $title = "BazaarSkinManagerLite v$version"
           $notes = @(
-            '基于上游 `v3.2.2` (`6fdea93`) 的 `perf-p0-p1` 测试构建，包含：',
-            '- P0 + P1 + P2 桌面端与 `BazaarSpineTrigger.dll` 性能优化',
-            '- R1~R10 立绘设置界面与游戏内对齐修复',
+            '## 新增与优化内容',
+            '- 全链路放宽 X/Y 偏移上限（动态立绘/分场景 ±2500，头像/静态立绘 ±1500）与缩放上限（5.0x），方便在任意分辨率和场景下把立绘放大并摆放到原始 UI 下方',
+            '- 预览视口外溢出的立绘增加暗色遮罩与清晰 1px 边界框，消除角色漂浮在黑边上的割裂感',
+            '- 新增「显示参考 UI」开关与「居中到画面」快捷按钮，参考 UI 普通面板透明度调柔和，方便摆位',
+            '- 设置窗口按屏幕尺寸自适应放大，操作与预览视野更宽敞',
+            ("- 内置自动更新源切换至 ``linzihong594/bazaar-skin-manager-lite``，从 v" + $version + " 起可在软件内直接检查并一键更新"),
+            '- 包含此前已落地的 P0+P1+P2 性能优化与 R1~R10 立绘对齐修复',
             '',
-            '下载选择：',
-            '- **目录版（推荐，秒开）**：`BazaarSkinManagerLite-v3.2.2-perf-win-x64-onedir.zip` — 解压后双击里面的 `BazaarSkinManagerLite-v3.2.2.exe`',
-            '- **单文件版（便携替换旧 EXE）**：`BazaarSkinManagerLite-v3.2.2.exe`',
+            '## 下载选择',
+            ("- 目录版（推荐，冷启动秒开）：``" + $baseName + "-win-x64-onedir.zip`` — 解压后双击 ``" + $baseName + ".exe``"),
+            ("- 单文件版（便携替换旧 EXE / 内置一键更新）：``" + $baseName + ".exe``"),
             '',
-            '复用旧皮肤：把原来旧版程序旁边的 `data/` 文件夹复制到新 EXE 同级目录（或设置环境变量 `BAZAAR_SKIN_LITE_DATA_DIR`）。'
+            '## 校验信息',
+            ("- Single-file EXE SHA-256: ``" + $exeSha + "``"),
+            ("- Onedir ZIP SHA-256: ``" + $zipSha + "``")
           ) -join "`n"
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
           $notes | Set-Content -LiteralPath $notesFile -Encoding UTF8
 
-          $assets = @(
-            "dist\BazaarSkinManagerLite-v3.2.2-perf-win-x64-onedir.zip",
-            "dist\BazaarSkinManagerLite-v3.2.2.exe",
-            "dist\SHA256SUMS.txt"
-          )
+          $assets = @($onedirZip, $onefileExe, "dist\SHA256SUMS.txt")
 
           $prevErr = $ErrorActionPreference
           $ErrorActionPreference = "Continue"
@@ -115,9 +141,9 @@ jobs:
           if ($viewCode -eq 0) {
             gh release upload $tag @assets --clobber --repo $env:GITHUB_REPOSITORY
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
-            gh release edit $tag --title $title --notes-file $notesFile --prerelease --target perf-p0-p1 --repo $env:GITHUB_REPOSITORY
+            gh release edit $tag --title $title --notes-file $notesFile --prerelease=false --latest --target perf-p0-p1 --repo $env:GITHUB_REPOSITORY
             if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
           } else {
-            gh release create $tag @assets --title $title --notes-file $notesFile --prerelease --target perf-p0-p1 --repo $env:GITHUB_REPOSITORY
+            gh release create $tag @assets --title $title --notes-file $notesFile --latest --target perf-p0-p1 --repo $env:GITHUB_REPOSITORY
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
           }

@@ -109,9 +109,9 @@ def normalize_scene_placements(raw: dict | None) -> dict[str, dict[str, float]]:
         if scene_name not in VALID_SCENE_PLACEMENT_KEYS or not isinstance(entry, dict):
             continue
         try:
-            dx = round(max(-500.0, min(500.0, float(entry.get("offset_x", 0.0)))), 1)
-            dy = round(max(-500.0, min(500.0, float(entry.get("offset_y", 0.0)))), 1)
-            sc = round(max(0.15, min(3.5, float(entry.get("scale_multiplier", 1.0)))), 3)
+            dx = round(max(-2500.0, min(2500.0, float(entry.get("offset_x", 0.0)))), 1)
+            dy = round(max(-2500.0, min(2500.0, float(entry.get("offset_y", 0.0)))), 1)
+            sc = round(max(0.15, min(5.0, float(entry.get("scale_multiplier", 1.0)))), 3)
         except (TypeError, ValueError):
             continue
         if abs(dx) < 0.05 and abs(dy) < 0.05 and abs(sc - 1.0) < 0.001:

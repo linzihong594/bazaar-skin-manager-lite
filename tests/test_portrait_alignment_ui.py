@@ -537,21 +537,23 @@ class TestSettingsDialogAlignmentWithTk(unittest.TestCase):
         )
         dlg = self._make_dialog(placement)
         try:
-            # Verify slider bounds aligned to [0.15, 3.5] (R10)
+            # Verify slider bounds aligned to [0.15, 5.0] (expanded range)
             self.assertAlmostEqual(float(dlg.slider_scale.cget("from_")), 0.15, places=3)
-            self.assertAlmostEqual(float(dlg.slider_scale.cget("to")), 3.5, places=3)
+            self.assertAlmostEqual(float(dlg.slider_scale.cget("to")), 5.0, places=3)
 
-            # Portrait tab: manual entry accepts 0.15 and 3.5, clamps outside range
+            # Portrait tab: manual entry accepts [0.15, 5.0] and ±1500 offsets, clamps outside range
             dlg._switch_tab(dlg.TAB_PORTRAIT)
-            dlg.val_scale_var.set("3.5")
+            self.assertAlmostEqual(float(dlg.slider_x.cget("from_")), -1500.0, places=1)
+            self.assertAlmostEqual(float(dlg.slider_x.cget("to")), 1500.0, places=1)
+            dlg.val_scale_var.set("5.0")
             dlg._commit_numeric_entry("scale")
-            self.assertAlmostEqual(dlg.portrait_scale, 3.5, places=3)
+            self.assertAlmostEqual(dlg.portrait_scale, 5.0, places=3)
             dlg.val_scale_var.set("0.15")
             dlg._commit_numeric_entry("scale")
             self.assertAlmostEqual(dlg.portrait_scale, 0.15, places=3)
-            dlg.val_scale_var.set("4.2")
+            dlg.val_scale_var.set("6.2")
             dlg._commit_numeric_entry("scale")
-            self.assertAlmostEqual(dlg.portrait_scale, 3.5, places=3)
+            self.assertAlmostEqual(dlg.portrait_scale, 5.0, places=3)
             dlg.val_scale_var.set("0.05")
             dlg._commit_numeric_entry("scale")
             self.assertAlmostEqual(dlg.portrait_scale, 0.15, places=3)
@@ -559,9 +561,9 @@ class TestSettingsDialogAlignmentWithTk(unittest.TestCase):
             # Standing tab: render 16:9 preview, verify exact 1:1 drag step & scale range
             dlg._standing_src = _make_marker_rgba((400, 800), fill=(90, 190, 140, 255))
             dlg._switch_tab(dlg.TAB_STANDING)
-            dlg.val_scale_var.set("3.5")
+            dlg.val_scale_var.set("5.0")
             dlg._commit_numeric_entry("scale")
-            self.assertAlmostEqual(dlg.standing_scale, 3.5, places=3)
+            self.assertAlmostEqual(dlg.standing_scale, 5.0, places=3)
             dlg.val_scale_var.set("0.15")
             dlg._commit_numeric_entry("scale")
             self.assertAlmostEqual(dlg.standing_scale, 0.15, places=3)
@@ -577,6 +579,67 @@ class TestSettingsDialogAlignmentWithTk(unittest.TestCase):
             self.assertAlmostEqual(dlg.standing_x, round(64.0 / px_per_unit, 1), places=1)
             self.assertAlmostEqual(dlg.standing_y, round(-32.0 / px_per_unit, 1), places=1)
             dlg._on_drag_end(SimpleNamespace())
+        finally:
+            dlg.destroy()
+
+    def test_expanded_spine_bounds_center_button_ref_ui_toggle_and_overflow_dim(self) -> None:
+        placement = _make_placement(
+            self.tmp_dir,
+            has_spine=True,
+            has_portrait=True,
+            has_standing=False,
+        )
+        dlg = self._make_dialog(placement)
+        try:
+            dlg._switch_tab(dlg.TAB_SPINE)
+            # Spine sliders span [-2500, 2500]
+            self.assertAlmostEqual(float(dlg.slider_x.cget("from_")), -2500.0, places=1)
+            self.assertAlmostEqual(float(dlg.slider_x.cget("to")), 2500.0, places=1)
+
+            dlg._on_scene_changed("旅程结算")
+            self.assertEqual(dlg.spine_scene, "EndOfGameScreen")
+
+            # Wide pose image overflowing outside the 16:9 viewport when placed far left
+            dlg.spine_metrics = SimpleNamespace(reference_pixels_per_spine_unit=1.0)
+            dlg.spine_pose = SimpleNamespace(
+                image=Image.new("RGBA", (1200, 1200), (255, 80, 80, 255)),
+                pixels_per_spine_unit=1.0,
+                min_x=-600.0,
+                max_y=600.0,
+            )
+            dlg.spine_x = -800.0
+            dlg.spine_y = 0.0
+            dlg.spine_scale = 1.0
+            dlg._gl_renderer = None
+            dlg.spine_loading = False
+            dlg.spine_error = None
+
+            # Use a tall canvas (800x700) so 16:9 viewport (800x450) leaves top/bottom letterbox (oy=125)
+            dlg.show_reference_ui_var.set(False)
+            frame_no_ref = dlg._build_spine_frame(800, 700)
+            # Top letterbox pixel should be heavily dimmed compared to pure bright red (255, 80, 80)
+            r_out, g_out, b_out, _a_out = frame_no_ref.getpixel((400, 40))
+            self.assertLess(r_out, 100)
+            # Inside viewport center area should show reference-free frame (no overlay difference)
+            dlg.show_reference_ui_var.set(True)
+            frame_with_ref = dlg._build_spine_frame(800, 700)
+            self.assertNotEqual(frame_no_ref.tobytes(), frame_with_ref.tobytes())
+
+            # Test "居中到画面" button moves EndOfGameScreen character root exactly to ref_w / 2
+            from core.scene_layout_model import compute_scene_projection
+            dlg.spine_x = 0.0
+            dlg._center_current_scene()
+            proj = compute_scene_projection(
+                "EndOfGameScreen",
+                aspect=dlg._get_preview_aspect(),
+                ui_scale=dlg._get_preview_ui_scale(),
+                bundle_metrics=dlg._scene_metrics,
+                auto_normalize=bool(dlg.scene_auto_normalize_var.get()),
+            )
+            scfg = dlg.scene_placements["EndOfGameScreen"]
+            final_x = float(proj["anchor_x"]) + scfg["offset_x"] * float(proj["px_per_ui_unit"])
+            self.assertAlmostEqual(final_x, float(proj["ref_w"]) * 0.5, delta=1.5)
+            self.assertAlmostEqual(scfg["offset_y"], 0.0, places=1)
         finally:
             dlg.destroy()
 

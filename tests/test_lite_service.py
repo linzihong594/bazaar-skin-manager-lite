@@ -4669,7 +4669,7 @@ class LiteSkinServiceTests(unittest.TestCase):
         from core.portrait_3d_generator import compute_live_portrait_rule
         from core import updater as upd
 
-        self.assertEqual(upd.APP_VERSION, "3.2.2")
+        self.assertEqual(upd.APP_VERSION, "3.2.3")
 
         # Build minimal valid Spine 4.2.43 skeleton with both "Idle" (8s) and "idle" (41s)
         anim_dir = self.tmp_path / "live_spine_42"

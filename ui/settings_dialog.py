@@ -220,8 +220,12 @@ class SkinSettingsDialog(ctk.CTkToplevel):
     TAB_STANDING = "静态立绘"
 
     SCENE_BASE_KEY = "__base__"
+    OFFSET_MIN = -2500.0
+    OFFSET_MAX = 2500.0
+    PORTRAIT_OFFSET_MIN = -1500.0
+    PORTRAIT_OFFSET_MAX = 1500.0
     SCALE_MIN = 0.15
-    SCALE_MAX = 3.5
+    SCALE_MAX = 5.0
     _VOICE_SEARCH_DEBOUNCE_MS = 150
     _ANIM_FRAME_INTERVAL_MS = 42  # ~24 fps smooth animation throttle
     _HQ_REFINE_DEBOUNCE_MS = 120
@@ -269,8 +273,15 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self._closed: bool = False
 
         self.title(f"皮肤设置 - {pack.name}")
-        self.geometry("940x730")
-        self.minsize(840, 620)
+        try:
+            sw = int(self.winfo_screenwidth())
+            sh = int(self.winfo_screenheight())
+            win_w = min(1120, max(900, sw - 80))
+            win_h = min(820, max(680, sh - 80))
+        except Exception:
+            win_w, win_h = 1060, 780
+        self.geometry(f"{win_w}x{win_h}")
+        self.minsize(860, 640)
         self.configure(fg_color=BG_ROOT)
         self.transient(parent)
         self.grab_set()
@@ -348,6 +359,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             value=bool(placement.get("scene_auto_normalize", True))
         )
         self.base_overlay_mainmenu_var = ctk.BooleanVar(value=True)
+        self.show_reference_ui_var = ctk.BooleanVar(value=True)
         self.preview_aspect_var = ctk.StringVar(
             value=SUPPORTED_ASPECTS[0] if SUPPORTED_ASPECTS else "16:9"
         )
@@ -772,7 +784,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
 
         viewport_bar = ctk.CTkFrame(self.scene_bar, fg_color="transparent")
         viewport_bar.grid(row=1, column=0, columnspan=3, pady=(5, 0), sticky="ew")
-        viewport_bar.grid_columnconfigure(4, weight=1)
+        viewport_bar.grid_columnconfigure(6, weight=1)
 
         ctk.CTkLabel(
             viewport_bar,
@@ -824,6 +836,38 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         )
         self.ui_scale_menu.grid(row=0, column=3, padx=(0, 12), sticky="w")
 
+        self.chk_show_ref_ui = ctk.CTkCheckBox(
+            viewport_bar,
+            text="显示参考 UI",
+            variable=self.show_reference_ui_var,
+            font=(FONT_FAMILY, 10),
+            text_color=TEXT_SECONDARY,
+            fg_color=ACCENT_BLUE,
+            hover_color=ACCENT_BLUE_HOVER,
+            border_color=BORDER_SUBTLE,
+            checkbox_width=15,
+            checkbox_height=15,
+            corner_radius=4,
+            command=self._on_reference_ui_toggled,
+        )
+        self.chk_show_ref_ui.grid(row=0, column=4, padx=(0, 10), sticky="w")
+
+        self.btn_center_scene = ctk.CTkButton(
+            viewport_bar,
+            text="居中到画面",
+            width=82,
+            height=24,
+            font=(FONT_FAMILY, 10),
+            fg_color=BG_DROP,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_PRIMARY,
+            corner_radius=6,
+            command=self._center_current_scene,
+        )
+        self.btn_center_scene.grid(row=0, column=5, padx=(0, 10), sticky="w")
+
         self.chk_base_overlay_mainmenu = ctk.CTkCheckBox(
             viewport_bar,
             text="叠加主界面微调预览",
@@ -838,7 +882,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             corner_radius=4,
             command=self._on_base_overlay_toggled,
         )
-        self.chk_base_overlay_mainmenu.grid(row=0, column=4, sticky="e")
+        self.chk_base_overlay_mainmenu.grid(row=0, column=6, sticky="e")
 
         self.scene_summary_lbl = ctk.CTkLabel(
             self.scene_bar,
@@ -923,9 +967,9 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         ).grid(row=0, column=0, padx=(14, 8), pady=(12, 6), sticky="w")
         self.slider_x = ctk.CTkSlider(
             ctrl_card,
-            from_=-500,
-            to=500,
-            number_of_steps=1000,
+            from_=self.OFFSET_MIN,
+            to=self.OFFSET_MAX,
+            number_of_steps=5000,
             progress_color=ACCENT_BLUE,
             command=self._on_slider_x,
         )
@@ -953,9 +997,9 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         ).grid(row=0, column=3, padx=(4, 8), pady=(12, 6), sticky="w")
         self.slider_y = ctk.CTkSlider(
             ctrl_card,
-            from_=-500,
-            to=500,
-            number_of_steps=1000,
+            from_=self.OFFSET_MIN,
+            to=self.OFFSET_MAX,
+            number_of_steps=5000,
             progress_color=ACCENT_BLUE,
             command=self._on_slider_y,
         )
@@ -986,7 +1030,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             ctrl_card,
             from_=self.SCALE_MIN,
             to=self.SCALE_MAX,
-            number_of_steps=335,
+            number_of_steps=485,
             progress_color=ACCENT_BLUE,
             command=self._on_slider_scale,
         )
@@ -1913,11 +1957,76 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self._refresh_spine_hint()
         self._schedule_render()
 
+    def _on_reference_ui_toggled(self) -> None:
+        self._schedule_render()
+
+    def _center_current_scene(self) -> None:
+        """Horizontally center the current Spine character within the active viewport."""
+        if self.current_tab != self.TAB_SPINE:
+            return
+        aspect = self._get_preview_aspect()
+        ui_scale = self._get_preview_ui_scale()
+        auto_normalize = bool(self.scene_auto_normalize_var.get())
+        proj_scene_key = (
+            "MainMenu" if self.spine_scene == self.SCENE_BASE_KEY else self.spine_scene
+        )
+        proj = compute_scene_projection(
+            proj_scene_key,
+            aspect=aspect,
+            ui_scale=ui_scale,
+            bundle_metrics=self._scene_metrics,
+            auto_normalize=auto_normalize,
+        )
+        ref_w = float(proj.get("ref_w") or (SCENE_REF_HEIGHT * aspect_ratio_value(aspect)))
+        anchor_x = float(proj["anchor_x"])
+        px_per_ui = float(proj["px_per_ui_unit"])
+        scale_factor = float(proj.get("scale_factor", 1.0))
+        mm_comp_ratio = float(proj.get("mm_compensation_ratio", 1.0))
+        base_ref_ppu = (
+            self.spine_metrics.reference_pixels_per_spine_unit * mm_comp_ratio
+            if self.spine_metrics is not None
+            else self._spine_game_ppu
+        )
+
+        if self.spine_scene == self.SCENE_BASE_KEY:
+            if bool(self.base_overlay_mainmenu_var.get()):
+                mm_cfg = self.scene_placements.get("MainMenu") or {}
+                mm_ox = float(mm_cfg.get("offset_x", 0.0))
+                mm_sc = float(mm_cfg.get("scale_multiplier", 1.0))
+            else:
+                mm_ox, mm_sc = 0.0, 1.0
+            game_ppu = (
+                base_ref_ppu * self.spine_scale * scale_factor * mm_sc
+                if self.spine_metrics is not None
+                else self._spine_game_ppu
+            )
+            if game_ppu <= 1e-6:
+                return
+            nx = (ref_w * 0.5 - anchor_x - mm_ox * px_per_ui) / game_ppu
+            self._set_active_values(nx, self.spine_y, self.spine_scale)
+        else:
+            scfg = self.scene_placements[self.spine_scene]
+            if px_per_ui <= 1e-6:
+                return
+            game_ppu = (
+                base_ref_ppu
+                * self.spine_scale
+                * scale_factor
+                * float(scfg["scale_multiplier"])
+                if self.spine_metrics is not None
+                else self._spine_game_ppu
+            )
+            nx = (ref_w * 0.5 - anchor_x - self.spine_x * game_ppu) / px_per_ui
+            self._set_active_values(nx, 0.0, float(scfg["scale_multiplier"]))
+
+        self._sync_controls_from_state()
+        self._schedule_render()
+
     def _refresh_base_overlay_toggle(self) -> None:
         if not hasattr(self, "chk_base_overlay_mainmenu"):
             return
         if self.current_tab == self.TAB_SPINE and self.spine_scene == self.SCENE_BASE_KEY:
-            self.chk_base_overlay_mainmenu.grid(row=0, column=4, sticky="e")
+            self.chk_base_overlay_mainmenu.grid(row=0, column=6, sticky="e")
         else:
             self.chk_base_overlay_mainmenu.grid_forget()
 
@@ -1927,22 +2036,22 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         if self.current_tab == self.TAB_SPINE:
             if self.spine_scene == self.SCENE_BASE_KEY:
                 self.coord_unit_hint.configure(
-                    text="坐标单位 · 全局基准：骨骼坐标 px（随缩放变化）",
+                    text="坐标单位 · 全局基准：骨骼坐标 px（±2500，缩放 0.15~5.00，随缩放变化）",
                     text_color=TEXT_MUTED,
                 )
             else:
                 self.coord_unit_hint.configure(
-                    text="坐标单位 · 分场景：场景偏移单位（100 = 1 世界单位）",
+                    text="坐标单位 · 分场景：场景偏移单位（±2500，100 = 1 世界单位，缩放 0.15~5.00）",
                     text_color=TAG_HERO_TEXT,
                 )
         elif self.current_tab == self.TAB_PORTRAIT:
             self.coord_unit_hint.configure(
-                text="坐标单位 · 局内头像偏移（1024 基准画布，缩放范围 0.15~3.50）",
+                text="坐标单位 · 局内头像偏移（±1500，1024 基准画布，缩放范围 0.15~5.00）",
                 text_color=TEXT_MUTED,
             )
         else:
             self.coord_unit_hint.configure(
-                text="坐标单位 · 静态立绘等比偏移（1024 基准长边，底部居中锚点，缩放范围 0.15~3.50）",
+                text="坐标单位 · 静态立绘等比偏移（±1500，1024 基准长边，底部居中锚点，缩放范围 0.15~5.00）",
                 text_color=TEXT_MUTED,
             )
 
@@ -2131,9 +2240,15 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             return self.portrait_x, self.portrait_y, self.portrait_scale
         return self.standing_x, self.standing_y, self.standing_scale
 
+    def _active_offset_bounds(self) -> tuple[float, float, int]:
+        if self.current_tab == self.TAB_SPINE:
+            return self.OFFSET_MIN, self.OFFSET_MAX, 5000
+        return self.PORTRAIT_OFFSET_MIN, self.PORTRAIT_OFFSET_MAX, 3000
+
     def _set_active_values(self, x: float, y: float, scale: float) -> None:
-        x = round(max(-500.0, min(500.0, x)), 1)
-        y = round(max(-500.0, min(500.0, y)), 1)
+        off_min, off_max, _steps = self._active_offset_bounds()
+        x = round(max(off_min, min(off_max, x)), 1)
+        y = round(max(off_min, min(off_max, y)), 1)
         scale = round(max(self.SCALE_MIN, min(self.SCALE_MAX, scale)), 3)
         if self.current_tab == self.TAB_SPINE:
             if self.spine_scene == self.SCENE_BASE_KEY:
@@ -2152,8 +2267,12 @@ class SkinSettingsDialog(ctk.CTkToplevel):
 
     def _sync_controls_from_state(self) -> None:
         x, y, s = self._get_active_values()
+        off_min, off_max, steps = self._active_offset_bounds()
         self._syncing_sliders = True
         try:
+            if float(self.slider_x.cget("from_")) != off_min or float(self.slider_x.cget("to")) != off_max:
+                self.slider_x.configure(from_=off_min, to=off_max, number_of_steps=steps)
+                self.slider_y.configure(from_=off_min, to=off_max, number_of_steps=steps)
             self.slider_x.set(x)
             self.slider_y.set(y)
             self.slider_scale.set(s)
@@ -2604,16 +2723,38 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             iy = round(root_y - pose.max_y * game_ppu * frame_scale)
             frame.alpha_composite(pose_img, (ix, iy))
 
-        overlay = self._get_scene_reference_overlay(
-            self.spine_scene,
-            display_w,
-            display_h,
-            aspect=aspect,
-            ui_scale=ui_scale,
-            guides=proj.get("guides"),
-        )
-        if overlay is not None:
-            frame.alpha_composite(overlay, (ox, oy))
+        # Dim overflow outside the true game viewport while keeping faint silhouettes visible,
+        # and draw a crisp 1px viewport border so edge clipping matches the game screen.
+        if ox > 0 or oy > 0:
+            dim_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+            dim_draw = ImageDraw.Draw(dim_layer, "RGBA")
+            dim_fill = (11, 14, 20, 205)
+            if oy > 0:
+                dim_draw.rectangle((0, 0, width, oy), fill=dim_fill)
+                if oy + display_h < height:
+                    dim_draw.rectangle((0, oy + display_h, width, height), fill=dim_fill)
+            if ox > 0:
+                dim_draw.rectangle((0, oy, ox, oy + display_h), fill=dim_fill)
+                if ox + display_w < width:
+                    dim_draw.rectangle((ox + display_w, oy, width, oy + display_h), fill=dim_fill)
+            dim_draw.rectangle(
+                (ox, oy, min(width - 1, ox + display_w - 1), min(height - 1, oy + display_h - 1)),
+                outline=(148, 175, 215, 165),
+                width=1,
+            )
+            frame.alpha_composite(dim_layer)
+
+        if bool(self.show_reference_ui_var.get()):
+            overlay = self._get_scene_reference_overlay(
+                self.spine_scene,
+                display_w,
+                display_h,
+                aspect=aspect,
+                ui_scale=ui_scale,
+                guides=proj.get("guides"),
+            )
+            if overlay is not None:
+                frame.alpha_composite(overlay, (ox, oy))
         return frame
 
     def _get_scene_reference_overlay(
@@ -2726,8 +2867,8 @@ class SkinSettingsDialog(ctk.CTkToplevel):
                     text_fill = (255, 226, 150, 230)
                     radius = 8
                 else:
-                    fill = (16, 22, 38, 135)
-                    outline = (130, 155, 200, 165)
+                    fill = (16, 22, 38, 95)
+                    outline = (130, 155, 200, 150)
                     text_fill = (205, 220, 245, 205)
                     radius = 10
                 draw.rounded_rectangle(

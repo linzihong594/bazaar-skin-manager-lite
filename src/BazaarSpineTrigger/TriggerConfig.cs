@@ -816,9 +816,9 @@ namespace BazaarSpineTrigger
             {
                 return false;
             }
-            dx = Math.Max(-500f, Math.Min(500f, dx));
-            dy = Math.Max(-500f, Math.Min(500f, dy));
-            sc = Math.Max(0.15f, Math.Min(3.5f, sc));
+            dx = Math.Max(-2500f, Math.Min(2500f, dx));
+            dy = Math.Max(-2500f, Math.Min(2500f, dy));
+            sc = Math.Max(0.15f, Math.Min(5.0f, sc));
             rule.OffsetX = dx;
             rule.OffsetY = dy;
             rule.ScaleMultiplier = sc;

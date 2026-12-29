@@ -1943,10 +1943,10 @@ class LiteSkinService:
                     if "default_placement" not in anim:
                         anim["default_placement"] = dict(anim.get("placement") or {})
                     scale = float(spine.get("scale_multiplier", 1.0))
-                    if not (0.1 <= scale <= 4.0):
-                        raise ValueError("Spine 缩放比例必须在 0.1 到 4.0 之间。")
-                    rx = max(-500.0, min(500.0, float(spine.get("root_x_offset", 0.0))))
-                    ry = max(-500.0, min(500.0, float(spine.get("root_y_offset", 300.0))))
+                    if not (0.1 <= scale <= 5.0):
+                        raise ValueError("Spine 缩放比例必须在 0.1 到 5.0 之间。")
+                    rx = max(-2500.0, min(2500.0, float(spine.get("root_x_offset", 0.0))))
+                    ry = max(-2500.0, min(2500.0, float(spine.get("root_y_offset", 300.0))))
                     anim_name = str(spine.get("animation") or "idle").strip() or "idle"
                     pvp_anim_name = str(spine.get("pvp_animation") or "").strip()
                     existing_placement = dict(anim.get("placement") or {})
@@ -1999,11 +1999,11 @@ class LiteSkinService:
         portrait_changed = False
         if portrait is not None:
             p_scale = float(portrait.get("scale", 1.0))
-            if not (0.15 <= p_scale <= 3.5):
-                raise ValueError("头像缩放比例必须在 0.15 到 3.5 之间。")
+            if not (0.15 <= p_scale <= 5.0):
+                raise ValueError("头像缩放比例必须在 0.15 到 5.0 之间。")
             new_portrait = {
-                "offset_x": round(max(-600.0, min(600.0, float(portrait.get("offset_x", 0.0)))), 1),
-                "offset_y": round(max(-600.0, min(600.0, float(portrait.get("offset_y", 0.0)))), 1),
+                "offset_x": round(max(-1500.0, min(1500.0, float(portrait.get("offset_x", 0.0)))), 1),
+                "offset_y": round(max(-1500.0, min(1500.0, float(portrait.get("offset_y", 0.0)))), 1),
                 "scale": round(p_scale, 3),
             }
             if "pop_out_top" in portrait and portrait["pop_out_top"] is not None:
@@ -2022,11 +2022,11 @@ class LiteSkinService:
             transforms["portrait_gameplay"] = new_portrait
         if standing is not None:
             s_scale = float(standing.get("scale", 1.0))
-            if not (0.15 <= s_scale <= 3.5):
-                raise ValueError("立绘缩放比例必须在 0.15 到 3.5 之间。")
+            if not (0.15 <= s_scale <= 5.0):
+                raise ValueError("立绘缩放比例必须在 0.15 到 5.0 之间。")
             new_standing = {
-                "offset_x": round(max(-600.0, min(600.0, float(standing.get("offset_x", 0.0)))), 1),
-                "offset_y": round(max(-600.0, min(600.0, float(standing.get("offset_y", 0.0)))), 1),
+                "offset_x": round(max(-1500.0, min(1500.0, float(standing.get("offset_x", 0.0)))), 1),
+                "offset_y": round(max(-1500.0, min(1500.0, float(standing.get("offset_y", 0.0)))), 1),
                 "scale": round(s_scale, 3),
             }
             if transforms.get("standing_overlay") != new_standing:
