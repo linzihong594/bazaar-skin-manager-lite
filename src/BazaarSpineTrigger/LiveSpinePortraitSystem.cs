@@ -93,6 +93,7 @@ namespace BazaarSpineTrigger
         private GameObject _camGo;
         private Camera _offscreenCam;
         private RenderTexture _renderTexture;
+        private RenderPipeline.StandardRequest _renderRequest;
         private GameObject _spineGo;
         private SkeletonAnimation _skelAnim;
         private MeshRenderer _spineRenderer;
@@ -196,15 +197,18 @@ namespace BazaarSpineTrigger
                 }
 
                 // 1. Allocate 512x512 transparent RenderTexture (~1.0 MB VRAM, 56% lower fill/VRAM than 768)
-                _renderTexture = new RenderTexture(
+                //    Use RenderTextureDescriptor with 16-bit depth matching Unity 6 URP expectations.
+                RenderTextureDescriptor rtDesc = new RenderTextureDescriptor(
                     RenderTextureSize,
                     RenderTextureSize,
-                    24,
-                    RenderTextureFormat.ARGB32);
+                    RenderTextureFormat.ARGB32,
+                    16);
+                rtDesc.useMipMap = false;
+                rtDesc.autoGenerateMips = false;
+                rtDesc.msaaSamples = 1;
+                rtDesc.sRGB = QualitySettings.activeColorSpace == ColorSpace.Linear;
+                _renderTexture = new RenderTexture(rtDesc);
                 _renderTexture.name = "BazaarSpineTrigger/live_portrait_rt_" + prefix;
-                _renderTexture.antiAliasing = 1;
-                _renderTexture.useMipMap = false;
-                _renderTexture.autoGenerateMips = false;
                 _renderTexture.wrapMode = TextureWrapMode.Clamp;
                 _renderTexture.filterMode = FilterMode.Bilinear;
                 _renderTexture.Create();
@@ -237,9 +241,13 @@ namespace BazaarSpineTrigger
                 _offscreenCam.depth = -100f;
                 _offscreenCam.allowHDR = false;
                 _offscreenCam.allowMSAA = false;
+                _offscreenCam.depthTextureMode = DepthTextureMode.None;
+                _offscreenCam.useOcclusionCulling = false;
                 _offscreenCam.targetTexture = _renderTexture;
                 _offscreenCam.enabled = false;
                 ConfigureUrpCameraData(_camGo);
+                _renderRequest = new RenderPipeline.StandardRequest();
+                _renderRequest.destination = _renderTexture;
 
                 // 4. Real-time Spine 4.2 SkeletonAnimation on the offscreen stage (no SpriteMask/Stencil)
                 _spineGo = new GameObject("LiveSpineSkeleton");
@@ -517,7 +525,14 @@ namespace BazaarSpineTrigger
             _skelAnim.Update(dt);
             _skelAnim.LateUpdate();
             ExpandOffscreenMeshBounds();
-            _offscreenCam.Render();
+            if (_renderRequest != null && RenderPipeline.SupportsRenderRequest(_offscreenCam, _renderRequest))
+            {
+                RenderPipeline.SubmitRenderRequest(_offscreenCam, _renderRequest);
+            }
+            else
+            {
+                _offscreenCam.Render();
+            }
         }
 
         private void ExpandOffscreenMeshBounds()
@@ -802,6 +817,7 @@ namespace BazaarSpineTrigger
                 _offscreenCam.targetTexture = null;
                 _offscreenCam = null;
             }
+            _renderRequest = null;
             if (_renderTexture != null)
             {
                 try
@@ -991,6 +1007,10 @@ namespace BazaarSpineTrigger
                 {
                     return;
                 }
+                SelectMinimalOffscreenRenderer(urpCamDataType, data);
+                SetEnumIntProperty(urpCamDataType, data, "requiresDepthOption", 0);
+                SetEnumIntProperty(urpCamDataType, data, "requiresColorOption", 0);
+                SetBoolProperty(urpCamDataType, data, "stopNaN", false);
                 SetBoolProperty(urpCamDataType, data, "renderPostProcessing", false);
                 SetBoolProperty(urpCamDataType, data, "renderShadows", false);
                 SetBoolProperty(urpCamDataType, data, "requiresDepthTexture", false);
@@ -999,6 +1019,116 @@ namespace BazaarSpineTrigger
             }
             catch
             {
+            }
+        }
+
+        private static void SelectMinimalOffscreenRenderer(Type urpCamDataType, object camData)
+        {
+            try
+            {
+                RenderPipelineAsset pipeline = GraphicsSettings.currentRenderPipeline;
+                if (pipeline == null)
+                {
+                    return;
+                }
+                Type urpAssetType = AccessTools.TypeByName(
+                    "UnityEngine.Rendering.Universal.UniversalRenderPipelineAsset");
+                Type urpRendererDataType = AccessTools.TypeByName(
+                    "UnityEngine.Rendering.Universal.UniversalRendererData");
+                if (urpAssetType == null || urpRendererDataType == null ||
+                    !urpAssetType.IsInstanceOfType(pipeline))
+                {
+                    return;
+                }
+
+                PropertyInfo listProp = AccessTools.Property(urpAssetType, "rendererDataList");
+                Array list = listProp != null ? listProp.GetValue(pipeline, null) as Array : null;
+                if (list == null)
+                {
+                    FieldInfo listField = AccessTools.Field(urpAssetType, "m_RendererDataList");
+                    list = listField != null ? listField.GetValue(pipeline) as Array : null;
+                }
+                if (list == null || list.Length == 0)
+                {
+                    return;
+                }
+
+                int mask = 1 << OffscreenLayer;
+                int selected = -1;
+                int minFeatures = int.MaxValue;
+                PropertyInfo opaqueProp = AccessTools.Property(urpRendererDataType, "opaqueLayerMask");
+                PropertyInfo transProp = AccessTools.Property(urpRendererDataType, "transparentLayerMask");
+                PropertyInfo featProp = AccessTools.Property(urpRendererDataType, "rendererFeatures");
+
+                for (int i = 0; i < list.Length; i++)
+                {
+                    object item = list.GetValue(i);
+                    if (item == null || !urpRendererDataType.IsInstanceOfType(item))
+                    {
+                        continue;
+                    }
+                    int opaqueMask = ReadLayerMaskValue(opaqueProp, item);
+                    int transMask = ReadLayerMaskValue(transProp, item);
+                    if ((opaqueMask & transMask & mask) == 0)
+                    {
+                        continue;
+                    }
+                    int featCount = 0;
+                    if (featProp != null)
+                    {
+                        System.Collections.ICollection feats =
+                            featProp.GetValue(item, null) as System.Collections.ICollection;
+                        if (feats != null)
+                        {
+                            featCount = feats.Count;
+                        }
+                    }
+                    if (featCount < minFeatures)
+                    {
+                        minFeatures = featCount;
+                        selected = i;
+                    }
+                }
+
+                if (selected >= 0)
+                {
+                    MethodInfo setRenderer = AccessTools.Method(
+                        urpCamDataType, "SetRenderer", new Type[] { typeof(int) });
+                    if (setRenderer != null)
+                    {
+                        setRenderer.Invoke(camData, new object[] { selected });
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static int ReadLayerMaskValue(PropertyInfo prop, object target)
+        {
+            if (prop == null || target == null)
+            {
+                return 0;
+            }
+            object val = prop.GetValue(target, null);
+            if (val is LayerMask)
+            {
+                return ((LayerMask)val).value;
+            }
+            if (val is int)
+            {
+                return (int)val;
+            }
+            return 0;
+        }
+
+        private static void SetEnumIntProperty(Type t, object target, string propName, int intVal)
+        {
+            PropertyInfo p = AccessTools.Property(t, propName);
+            if (p != null && p.CanWrite && p.PropertyType.IsEnum)
+            {
+                p.SetValue(target, Enum.ToObject(p.PropertyType, intVal), null);
             }
         }
 
@@ -1062,8 +1192,8 @@ namespace BazaarSpineTrigger
             public List<byte[]> PageBytes;
         }
 
-        private const int MaxCachedLiveAssets = 4;
-        private const int MaxPreloadedDirs = 8;
+        private const int MaxCachedLiveAssets = 2;
+        private const int MaxPreloadedDirs = 4;
         private const long MaxPreloadTextBytes = 16L * 1024L * 1024L;
         private const long MaxPreloadPngBytes = 32L * 1024L * 1024L;
         private const float LiveDataScale = 0.01f;

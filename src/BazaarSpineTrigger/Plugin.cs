@@ -18,7 +18,7 @@ namespace BazaarSpineTrigger
     {
         public const string PluginGuid = "bazaar-skin-lite.spine-pvp-trigger";
         public const string PluginName = "Bazaar Spine PvP Trigger";
-        public const string PluginVersion = "1.8.3";
+        public const string PluginVersion = "1.8.4";
 
         internal static BepInEx.Logging.ManualLogSource Log;
         internal static Plugin Instance;
@@ -31,11 +31,12 @@ namespace BazaarSpineTrigger
         private Harmony _harmony;
         private Behaviour _fallbackAudioListener;
         private bool _loggedFallbackAudioListener;
-        private int _lastAudioListenerCheckFrame = -1;
+        private float _nextAudioListenerCheckTime;
         private float _nextConfigHotReloadCheck;
         private int _appliedConfigGeneration;
 
         private const float ConfigFallbackPollInterval = 5.0f;
+        private const float AudioListenerCheckInterval = 2.0f;
 
         private void Awake()
         {
@@ -145,12 +146,12 @@ namespace BazaarSpineTrigger
         {
             try
             {
-                int frame = Time.frameCount;
-                if (!force && _lastAudioListenerCheckFrame == frame)
+                float now = Time.unscaledTime;
+                if (!force && now < _nextAudioListenerCheckTime)
                 {
                     return;
                 }
-                _lastAudioListenerCheckFrame = frame;
+                _nextAudioListenerCheckTime = now + AudioListenerCheckInterval;
 
                 EnsureAudioListenerBindings();
                 Type listenerType = _audioListenerType;

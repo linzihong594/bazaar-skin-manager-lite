@@ -210,7 +210,7 @@ class TestBindingPresets(unittest.TestCase):
                     places=1,
                 )
                 self.assertTrue(reloaded.state["lite_settings_dirty"])
-                self.assertEqual(upd.APP_VERSION, "3.2.6")
+                self.assertEqual(upd.APP_VERSION, "3.2.7")
 
 
 class TestV326Fixes(unittest.TestCase):
@@ -469,6 +469,22 @@ class TestV326Fixes(unittest.TestCase):
 
             self.assertIn("Skin_VAN_01a", captured["live_portrait_rules"])
             self.assertEqual(captured["live_portrait_rules"]["Skin_VAN_01a"]["hide_slots"], ["bg", "fg"])
+
+    def test_trigger_plugin_urp_and_cache_hardening_source_checks(self) -> None:
+        trig_dir = ROOT / "src" / "BazaarSpineTrigger"
+        plugin_cs = (trig_dir / "Plugin.cs").read_text(encoding="utf-8")
+        live_cs = (trig_dir / "LiveSpinePortraitSystem.cs").read_text(encoding="utf-8")
+        opp_cs = (trig_dir / "SpineOpponentRestorer.cs").read_text(encoding="utf-8")
+
+        self.assertIn('PluginVersion = "1.8.4"', plugin_cs)
+        self.assertIn("AudioListenerCheckInterval = 2.0f", plugin_cs)
+        self.assertIn("SubmitRenderRequest", live_cs)
+        self.assertIn("requiresDepthOption", live_cs)
+        self.assertIn("SetRenderer", live_cs)
+        self.assertIn("MaxCachedLiveAssets = 2", live_cs)
+        self.assertIn("MaxPreloadedDirs = 4", live_cs)
+        self.assertIn("MaxCachedOriginalAssets = 4", opp_cs)
+        self.assertIn("24L * 1024 * 1024", opp_cs)
 
 
 if __name__ == "__main__":

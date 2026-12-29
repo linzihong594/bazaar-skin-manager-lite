@@ -15,7 +15,7 @@ namespace BazaarSpineTrigger
 {
     internal static class SpineAnimationHelper
     {
-        private const int MaxCachedOriginalAssets = 12;
+        private const int MaxCachedOriginalAssets = 4;
 
         private static readonly Dictionary<int, float> LastTriggeredAt =
             new Dictionary<int, float>();
@@ -387,7 +387,7 @@ namespace BazaarSpineTrigger
             }
             ThreadPool.QueueUserWorkItem(delegate
             {
-                long remaining = 64L * 1024 * 1024;
+                long remaining = 24L * 1024 * 1024;
                 try
                 {
                     foreach (string folder in Directory.EnumerateDirectories(root))
