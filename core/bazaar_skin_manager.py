@@ -8,6 +8,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import logging
 import os
 import re
 import shutil
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
@@ -36,6 +38,7 @@ from paths import (
 
 APP_ID = "1617400"
 MANAGER_VERSION = "1.6.1-lite"
+LOGGER = logging.getLogger("bazaar_skin_manager.core")
 PROJECT_ROOT = _lite_bundle_root()
 DEFAULT_RUNTIME = _lite_runtime_dll_path()
 DEFAULT_RUNTIME_METADATA = _lite_runtime_metadata_path()
@@ -204,6 +207,55 @@ def spine_record_prefix(item: dict) -> str:
                 return str(b["prefix"]).strip()
     target = item.get("target") or {}
     return str(target.get("prefix") or "").strip() if isinstance(target, dict) else ""
+
+
+def parse_live_portrait_rules_from_cfg(cfg_path: Path) -> dict[str, dict]:
+    """Parse existing @live_portrait.<prefix>=... entries from bazaar-spine-triggers.cfg."""
+    rules: dict[str, dict] = {}
+    if not cfg_path.is_file():
+        return rules
+    try:
+        text = cfg_path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return rules
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("@live_portrait.") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        pfx = k[len("@live_portrait.") :].strip()
+        parts = v.split("|")
+        if not pfx or len(parts) < 8:
+            continue
+        try:
+            skel_dir = parts[0].strip()
+            anim = parts[1].strip() or "Idle"
+            rx_norm = float(parts[2])
+            ry_norm = float(parts[3])
+            ppu_norm = float(parts[4])
+            ox = float(parts[5])
+            oy = float(parts[6])
+            sc = float(parts[7])
+            hide_slots = [
+                s.strip()
+                for s in (parts[8].split(",") if len(parts) > 8 else [])
+                if s.strip()
+            ]
+        except (TypeError, ValueError):
+            continue
+        if skel_dir and ppu_norm > 1e-6:
+            rules[pfx] = {
+                "skel_dir": skel_dir,
+                "animation": anim,
+                "rx_norm": rx_norm,
+                "ry_norm": ry_norm,
+                "ppu_norm": ppu_norm,
+                "offset_x": ox,
+                "offset_y": oy,
+                "scale": sc,
+                "hide_slots": hide_slots,
+            }
+    return rules
 
 
 def sync_spine_trigger_plugin(
@@ -2623,64 +2675,23 @@ def install_many(
                     return ""
                 return tok if tok.startswith("Skin_") else "Skin_" + tok
 
-            def _collect_pack_portrait_rules(pack_dir: Path, manifest_obj: dict) -> None:
-                pfx = _resolve_pack_prefix(manifest_obj)
-                if not pfx:
-                    return
-                pa = manifest_obj.get("portrait_animation")
-                has_pa = isinstance(pa, dict) and bool(pa.get("file"))
-                # Legacy low-FPS sprite-sheet portraits (@portrait_anim) are retired in v3.1.0;
-                # dynamic Spine 4.x skins always use full-FPS HD live Spine portraits (@live_portrait).
-                anim_cfg = manifest_obj.get("animation") or {}
-                if anim_cfg.get("mode") == "spine":
-                    anim_dir = pack_dir / "animation"
-                    if anim_dir.is_dir():
-                        try:
-                            from portrait_3d_generator import compute_live_portrait_rule
-                        except ImportError:
-                            from core.portrait_3d_generator import compute_live_portrait_rule
-                        aid_key = str((manifest_obj.get("adapter") or {}).get("id") or "").strip().casefold()
-                        pid_key = str(manifest_obj.get("id") or "").strip().casefold()
-                        p_tr = (
-                            (portrait_transforms or {}).get(aid_key)
-                            or (portrait_transforms or {}).get(pid_key)
-                            or (portrait_transforms or {}).get(pfx.casefold())
-                            or {}
-                        )
-                        # Prefer aligning against unbaked original workspace portrait_gameplay.png
-                        # and applying user (offset_x, offset_y, scale) non-destructively.
-                        orig_pg_raw = str(p_tr.get("orig_portrait_path") or "").strip()
-                        orig_pg = Path(orig_pg_raw) if orig_pg_raw else None
-                        deployed_pg = pack_dir / "assets" / "portrait_gameplay.png"
-                        if orig_pg is not None and orig_pg.is_file():
-                            lp_rule = compute_live_portrait_rule(
-                                anim_dir,
-                                offset_x=float(p_tr.get("offset_x", 0.0)),
-                                offset_y=float(p_tr.get("offset_y", 0.0)),
-                                scale=float(p_tr.get("scale", 1.0)),
-                                has_portrait_anim=has_pa,
-                                portrait_png_path=orig_pg,
-                            )
-                        elif deployed_pg.is_file():
-                            lp_rule = compute_live_portrait_rule(
-                                anim_dir,
-                                offset_x=0.0,
-                                offset_y=0.0,
-                                scale=1.0,
-                                has_portrait_anim=has_pa,
-                                portrait_png_path=deployed_pg,
-                            )
-                        else:
-                            lp_rule = compute_live_portrait_rule(
-                                anim_dir,
-                                offset_x=float(p_tr.get("offset_x", 0.0)),
-                                offset_y=float(p_tr.get("offset_y", 0.0)),
-                                scale=float(p_tr.get("scale", 1.0)),
-                                has_portrait_anim=has_pa,
-                            )
-                        if lp_rule is not None:
-                            live_portrait_rules[pfx] = lp_rule
+            existing_lp_rules: dict[str, dict] = {}
+            existing_cfg_mtime = 0.0
+            if is_incremental:
+                existing_cfg_path = (
+                    game.game_dir
+                    / "BepInEx"
+                    / "config"
+                    / SPINE_TRIGGER_CONFIG_FILENAME
+                )
+                existing_lp_rules = parse_live_portrait_rules_from_cfg(existing_cfg_path)
+                try:
+                    if existing_cfg_path.is_file():
+                        existing_cfg_mtime = existing_cfg_path.stat().st_mtime
+                except OSError:
+                    existing_cfg_mtime = 0.0
 
+            pack_entries_for_lp: list[tuple[Path, dict, bool]] = []
             for entry in kept_pack_records:
                 kp_dir = Path(str(entry.get("path") or ""))
                 km_path = kp_dir / "mod.json"
@@ -2692,9 +2703,127 @@ def install_many(
                     continue
                 if km.get("audio_manifest"):
                     has_any_audio_packs = True
-                _collect_pack_portrait_rules(kp_dir, km)
+                pack_entries_for_lp.append((kp_dir, km, True))
             for pack_dest, manifest in zip(pack_destinations, manifests):
-                _collect_pack_portrait_rules(pack_dest, manifest)
+                pack_entries_for_lp.append((pack_dest, manifest, False))
+
+            pending_lp_tasks: list[tuple[str, Path, float, float, float, bool, Path | None, Path]] = []
+            for pack_dir, manifest_obj, is_kept in pack_entries_for_lp:
+                pfx = _resolve_pack_prefix(manifest_obj)
+                if not pfx:
+                    continue
+                pa = manifest_obj.get("portrait_animation")
+                has_pa = isinstance(pa, dict) and bool(pa.get("file"))
+                # Legacy low-FPS sprite-sheet portraits (@portrait_anim) are retired in v3.1.0;
+                # dynamic Spine 4.x skins always use full-FPS HD live Spine portraits (@live_portrait).
+                anim_cfg = manifest_obj.get("animation") or {}
+                if anim_cfg.get("mode") != "spine":
+                    continue
+                anim_dir = pack_dir / "animation"
+                if not anim_dir.is_dir():
+                    continue
+                aid_key = str((manifest_obj.get("adapter") or {}).get("id") or "").strip().casefold()
+                pid_key = str(manifest_obj.get("id") or "").strip().casefold()
+                p_tr = (
+                    (portrait_transforms or {}).get(aid_key)
+                    or (portrait_transforms or {}).get(pid_key)
+                    or (portrait_transforms or {}).get(pfx.casefold())
+                    or {}
+                )
+                ox = round(float(p_tr.get("offset_x", 0.0)), 1)
+                oy = round(float(p_tr.get("offset_y", 0.0)), 1)
+                sc = round(max(0.15, min(5.0, float(p_tr.get("scale", 1.0)))), 3)
+                # Prefer aligning against unbaked original workspace portrait_gameplay.png
+                # and applying user (offset_x, offset_y, scale) non-destructively.
+                orig_pg_raw = str(p_tr.get("orig_portrait_path") or "").strip()
+                orig_pg = Path(orig_pg_raw) if orig_pg_raw else None
+                deployed_pg = pack_dir / "assets" / "portrait_gameplay.png"
+
+                reused = False
+                if is_incremental and is_kept and pfx in existing_lp_rules:
+                    existing = existing_lp_rules[pfx]
+                    try:
+                        same_skel = (
+                            str(Path(existing["skel_dir"]).resolve()).casefold()
+                            == str(anim_dir.resolve()).casefold()
+                        )
+                        same_tr = (
+                            abs(existing["offset_x"] - ox) <= 0.05
+                            and abs(existing["offset_y"] - oy) <= 0.05
+                            and abs(existing["scale"] - sc) <= 0.002
+                        )
+                        orig_fresh = True
+                        if orig_pg is not None and orig_pg.is_file():
+                            orig_fresh = orig_pg.stat().st_mtime <= existing_cfg_mtime + 1.0
+                        if same_skel and same_tr and orig_fresh:
+                            live_portrait_rules[pfx] = dict(existing)
+                            reused = True
+                    except OSError:
+                        reused = False
+
+                if not reused:
+                    pending_lp_tasks.append(
+                        (
+                            pfx,
+                            anim_dir,
+                            float(p_tr.get("offset_x", 0.0)),
+                            float(p_tr.get("offset_y", 0.0)),
+                            float(p_tr.get("scale", 1.0)),
+                            has_pa,
+                            orig_pg,
+                            deployed_pg,
+                        )
+                    )
+
+            if pending_lp_tasks:
+                try:
+                    from portrait_3d_generator import compute_live_portrait_rule
+                except ImportError:
+                    from core.portrait_3d_generator import compute_live_portrait_rule
+
+                def _run_lp_task(
+                    task: tuple[str, Path, float, float, float, bool, Path | None, Path]
+                ) -> tuple[str, dict | None]:
+                    t_pfx, t_anim, t_ox, t_oy, t_sc, t_has_pa, t_orig_pg, t_deployed_pg = task
+                    if t_orig_pg is not None and t_orig_pg.is_file():
+                        lp_rule = compute_live_portrait_rule(
+                            t_anim,
+                            offset_x=t_ox,
+                            offset_y=t_oy,
+                            scale=t_sc,
+                            has_portrait_anim=t_has_pa,
+                            portrait_png_path=t_orig_pg,
+                        )
+                    elif t_deployed_pg.is_file():
+                        lp_rule = compute_live_portrait_rule(
+                            t_anim,
+                            offset_x=0.0,
+                            offset_y=0.0,
+                            scale=1.0,
+                            has_portrait_anim=t_has_pa,
+                            portrait_png_path=t_deployed_pg,
+                        )
+                    else:
+                        lp_rule = compute_live_portrait_rule(
+                            t_anim,
+                            offset_x=t_ox,
+                            offset_y=t_oy,
+                            scale=t_sc,
+                            has_portrait_anim=t_has_pa,
+                        )
+                    return t_pfx, lp_rule
+
+                if len(pending_lp_tasks) == 1:
+                    r_pfx, r_rule = _run_lp_task(pending_lp_tasks[0])
+                    if r_rule is not None:
+                        live_portrait_rules[r_pfx] = r_rule
+                else:
+                    with ThreadPoolExecutor(
+                        max_workers=min(4, len(pending_lp_tasks))
+                    ) as pool:
+                        for r_pfx, r_rule in pool.map(_run_lp_task, pending_lp_tasks):
+                            if r_rule is not None:
+                                live_portrait_rules[r_pfx] = r_rule
 
             spine_trigger_record = sync_spine_trigger_plugin(
                 game,

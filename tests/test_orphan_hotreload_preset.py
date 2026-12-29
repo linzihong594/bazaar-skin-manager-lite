@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import tempfile
 import unittest
@@ -19,6 +20,7 @@ if str(ROOT / "core") not in sys.path:
 import bazaar_skin_manager as bsm  # noqa: E402
 import lite_service as ls  # noqa: E402
 import portrait_3d_generator as p3d  # noqa: E402
+import spine_manager_core as smc  # noqa: E402
 import updater as upd  # noqa: E402
 from mod_studio_core import StudioWorkspace  # noqa: E402
 
@@ -208,7 +210,265 @@ class TestBindingPresets(unittest.TestCase):
                     places=1,
                 )
                 self.assertTrue(reloaded.state["lite_settings_dirty"])
-                self.assertEqual(upd.APP_VERSION, "3.2.5")
+                self.assertEqual(upd.APP_VERSION, "3.2.6")
+
+
+class TestV326Fixes(unittest.TestCase):
+    def test_logger_defined_and_incremental_install_prunes_orphan_without_name_error(self) -> None:
+        self.assertIsInstance(bsm.LOGGER, logging.Logger)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game_dir = root / "game"
+            (game_dir / "TheBazaar_Data").mkdir(parents=True)
+            (game_dir / "TheBazaar.exe").write_bytes(b"exe")
+            (game_dir / "BepInEx" / "core").mkdir(parents=True)
+            (game_dir / "BepInEx" / "config").mkdir(parents=True)
+            runtime_dll = root / "BazaarSkinManager.Runtime.dll"
+            runtime_dll.write_bytes(b"runtime-dll")
+
+            data_dir = root / "data"
+            mods_dir = data_dir / "mods"
+            mgr_dir = data_dir / "manager"
+            mods_dir.mkdir(parents=True)
+            mgr_dir.mkdir(parents=True)
+
+            kept_dir = mods_dir / "local.vanessa.kept"
+            kept_dir.mkdir()
+            kept_manifest = {
+                "id": "local.vanessa.kept",
+                "version": "1.0.0",
+                "target": {"hero": "Vanessa", "skin_name_contains": "Skin_VAN_01"},
+                "adapter": {"id": "vanessa-default"},
+                "animation": {"mode": "none"},
+            }
+            (kept_dir / "mod.json").write_text(json.dumps(kept_manifest), encoding="utf-8")
+
+            orphan_dir = mods_dir / "local.old.orphan"
+            orphan_dir.mkdir()
+            (orphan_dir / "mod.json").write_text("{}", encoding="utf-8")
+
+            game = bsm.GameInstall(
+                game_dir=game_dir,
+                manifest=None,
+                build_id="1",
+                complete=True,
+            )
+            inc_state = {
+                "kept_pack_records": [
+                    {
+                        "id": "local.vanessa.kept",
+                        "version": "1.0.0",
+                        "path": str(kept_dir),
+                        "target": {"hero": "Vanessa", "skin_name_contains": "Skin_VAN_01"},
+                        "manifest_sha256": bsm.sha256_file(kept_dir / "mod.json"),
+                    }
+                ],
+                "kept_spine_replacements": [],
+                "kept_native_patches": [],
+                "dirty_native_patches": [],
+                "removed_pack_paths": [],
+                "previous_catalog_patch": None,
+            }
+            with patch.object(bsm, "mods_root", return_value=mods_dir), \
+                 patch.object(bsm, "manager_root", return_value=mgr_dir), \
+                 patch.object(bsm, "existing_install_record", return_value={}), \
+                 patch.object(bsm, "ensure_bepinex", return_value={"version": "5.4.23.5", "installed": False}), \
+                 patch.object(bsm, "sync_spine_trigger_plugin", return_value=None), \
+                 patch.object(bsm, "repair_inherited_acl", return_value=None), \
+                 patch.object(bsm, "runtime_compatibility_payload", return_value={"ok": True}), \
+                 patch.object(bsm, "runtime_release_info", return_value={"version": "1.0", "source_path": str(runtime_dll), "sha256": bsm.sha256_file(runtime_dll)}), \
+                 patch.object(bsm, "fingerprint", return_value={"app_id": "1617400", "complete": True, "files": {}}), \
+                 self.assertLogs(bsm.LOGGER.name, level="INFO") as log_ctx:
+                bsm.install_many(
+                    runtime_dll,
+                    [],
+                    game,
+                    spine_requests=[],
+                    incremental_state=inc_state,
+                )
+
+            self.assertFalse(orphan_dir.exists())
+            self.assertTrue(kept_dir.is_dir())
+            self.assertTrue(any("local.old.orphan" in msg for msg in log_ctx.output))
+
+    def test_spine_cache_stores_source_sha256_and_restores_orig_after_prune(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mgr_dir = root / "manager"
+            cache_dir = mgr_dir / "spine-bundle-cache"
+            orig_export = root / "mods" / "_orig_spine"
+            src_sha = "deadbeef" * 8
+            prefix = "Skin_VAN_01a"
+
+            src_orig = orig_export / prefix
+            src_orig.mkdir(parents=True)
+            for name in smc._ORIG_SPINE_FILES:
+                (src_orig / name).write_bytes(f"data-{name}".encode("utf-8"))
+
+            staged_bundle = root / "staged.bundle"
+            staged_bundle.write_bytes(b"fake-unity-bundle-bytes")
+            out_sha = bsm.sha256_file(staged_bundle)
+
+            with patch.object(smc, "manager_root", return_value=mgr_dir):
+                smc._store_cached_spine_bundle(
+                    "cachekey01",
+                    prefix,
+                    staged_bundle,
+                    {
+                        "source_crc32": 111,
+                        "output_crc32": 222,
+                        "output_sha256": out_sha,
+                        "automatic_scale": 1.0,
+                        "final_scale": 1.25,
+                    },
+                    source_sha256=src_sha,
+                    orig_export_dir=orig_export,
+                )
+                meta = json.loads((cache_dir / "cachekey01.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta.get("source_sha256"), src_sha)
+
+                smc.prune_spine_bundle_cache(cache_dir)
+                self.assertTrue((cache_dir / "orig" / src_sha / prefix).is_dir())
+
+                # Simulate 一键还原 removing _orig_spine
+                import shutil
+                shutil.rmtree(orig_export)
+                self.assertFalse(src_orig.exists())
+
+                restored_bundle = root / "restored.bundle"
+                hit = smc._try_load_cached_spine_bundle(
+                    "cachekey01",
+                    restored_bundle,
+                    orig_export,
+                    source_sha256=src_sha,
+                )
+                self.assertIsNotNone(hit)
+                hit_prefix, hit_res = hit
+                self.assertEqual(hit_prefix, prefix)
+                self.assertTrue(hit_res["cache_hit"])
+                self.assertEqual(restored_bundle.read_bytes(), b"fake-unity-bundle-bytes")
+                for name in smc._ORIG_SPINE_FILES:
+                    self.assertTrue((src_orig / name).is_file())
+
+    def test_prune_spine_bundle_cache_preserves_orig_for_legacy_meta_without_source_sha(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "spine-bundle-cache"
+            cache_dir.mkdir(parents=True)
+            legacy_meta = {
+                "cache_version": smc.SPINE_BUNDLE_CACHE_VERSION,
+                "prefix": "Skin_VAN_01a",
+                "source_crc32": 1,
+                "output_crc32": 2,
+                "output_sha256": "abc",
+                "automatic_scale": 1.0,
+                "final_scale": 1.0,
+            }
+            (cache_dir / "legacy.json").write_text(json.dumps(legacy_meta), encoding="utf-8")
+            (cache_dir / "legacy.bundle").write_bytes(b"bundle")
+            orig_dir = cache_dir / "orig" / ("a" * 64) / "Skin_VAN_01a"
+            orig_dir.mkdir(parents=True)
+            (orig_dir / "orig.skel").write_bytes(b"skel")
+
+            smc.prune_spine_bundle_cache(cache_dir)
+            self.assertTrue(orig_dir.is_dir())
+            self.assertTrue((orig_dir / "orig.skel").is_file())
+
+    def test_parse_live_portrait_rules_and_incremental_install_reuses_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game_dir = root / "game"
+            (game_dir / "TheBazaar_Data").mkdir(parents=True)
+            (game_dir / "TheBazaar.exe").write_bytes(b"exe")
+            cfg_dir = game_dir / "BepInEx" / "config"
+            cfg_dir.mkdir(parents=True)
+            (game_dir / "BepInEx" / "core").mkdir(parents=True)
+            runtime_dll = root / "BazaarSkinManager.Runtime.dll"
+            runtime_dll.write_bytes(b"runtime-dll")
+
+            data_dir = root / "data"
+            mods_dir = data_dir / "mods"
+            mgr_dir = data_dir / "manager"
+            kept_dir = mods_dir / "local.vanessa.spine"
+            anim_dir = kept_dir / "animation"
+            anim_dir.mkdir(parents=True)
+            mgr_dir.mkdir(parents=True)
+
+            kept_manifest = {
+                "id": "local.vanessa.spine",
+                "version": "1.0.0",
+                "target": {"hero": "Vanessa", "skin_name_contains": "Skin_VAN_01"},
+                "adapter": {"id": "vanessa-default"},
+                "animation": {"mode": "spine", "files": ["animation/c.json"]},
+            }
+            (kept_dir / "mod.json").write_text(json.dumps(kept_manifest), encoding="utf-8")
+
+            cfg_path = cfg_dir / bsm.SPINE_TRIGGER_CONFIG_FILENAME
+            cfg_path.write_text(
+                f"@live_portrait.Skin_VAN_01a={anim_dir.resolve()}|Idle|0.500000|0.800000|0.00250000|12.5|-4.0|1.250|bg,fg\n",
+                encoding="utf-8",
+            )
+            parsed = bsm.parse_live_portrait_rules_from_cfg(cfg_path)
+            self.assertIn("Skin_VAN_01a", parsed)
+            self.assertAlmostEqual(parsed["Skin_VAN_01a"]["offset_x"], 12.5)
+            self.assertAlmostEqual(parsed["Skin_VAN_01a"]["offset_y"], -4.0)
+            self.assertAlmostEqual(parsed["Skin_VAN_01a"]["scale"], 1.25)
+            self.assertEqual(parsed["Skin_VAN_01a"]["hide_slots"], ["bg", "fg"])
+
+            game = bsm.GameInstall(
+                game_dir=game_dir,
+                manifest=None,
+                build_id="1",
+                complete=True,
+            )
+            inc_state = {
+                "kept_pack_records": [
+                    {
+                        "id": "local.vanessa.spine",
+                        "version": "1.0.0",
+                        "path": str(kept_dir),
+                        "target": {"hero": "Vanessa", "skin_name_contains": "Skin_VAN_01"},
+                        "manifest_sha256": bsm.sha256_file(kept_dir / "mod.json"),
+                    }
+                ],
+                "kept_spine_replacements": [
+                    {
+                        "adapter_id": "vanessa-default",
+                        "target": {"hero": "Vanessa", "skin": "Skin_VAN_01/A", "prefix": "Skin_VAN_01a"},
+                    }
+                ],
+                "kept_native_patches": [],
+                "dirty_native_patches": [],
+                "removed_pack_paths": [],
+                "previous_catalog_patch": None,
+            }
+            captured: dict = {}
+
+            def _fake_sync(_game, _spines, **kwargs):
+                captured["live_portrait_rules"] = kwargs.get("live_portrait_rules")
+                return None
+
+            with patch.object(bsm, "mods_root", return_value=mods_dir), \
+                 patch.object(bsm, "manager_root", return_value=mgr_dir), \
+                 patch.object(bsm, "existing_install_record", return_value={}), \
+                 patch.object(bsm, "ensure_bepinex", return_value={"version": "5.4.23.5", "installed": False}), \
+                 patch.object(bsm, "sync_spine_trigger_plugin", side_effect=_fake_sync), \
+                 patch.object(bsm, "repair_inherited_acl", return_value=None), \
+                 patch.object(bsm, "runtime_compatibility_payload", return_value={"ok": True}), \
+                 patch.object(bsm, "runtime_release_info", return_value={"version": "1.0", "source_path": str(runtime_dll), "sha256": bsm.sha256_file(runtime_dll)}), \
+                 patch.object(bsm, "fingerprint", return_value={"app_id": "1617400", "complete": True, "files": {}}), \
+                 patch.object(p3d, "compute_live_portrait_rule", side_effect=AssertionError("Should reuse existing rule")) as mock_lp:
+                bsm.install_many(
+                    runtime_dll,
+                    [],
+                    game,
+                    spine_requests=[],
+                    portrait_transforms={"vanessa-default": {"offset_x": 12.5, "offset_y": -4.0, "scale": 1.25}},
+                    incremental_state=inc_state,
+                )
+                self.assertEqual(mock_lp.call_count, 0)
+
+            self.assertIn("Skin_VAN_01a", captured["live_portrait_rules"])
+            self.assertEqual(captured["live_portrait_rules"]["Skin_VAN_01a"]["hide_slots"], ["bg", "fg"])
 
 
 if __name__ == "__main__":

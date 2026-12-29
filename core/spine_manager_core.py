@@ -1811,6 +1811,8 @@ def _try_load_cached_spine_bundle(
     orig_export_dir: Path | None,
     *,
     source_sha256: str = "",
+    source_bundle: Path | None = None,
+    unity_version: str = "",
 ) -> tuple[str, dict] | None:
     cache_dir = _spine_bundle_cache_dir()
     meta_path = cache_dir / f"{cache_key}.json"
@@ -1823,6 +1825,8 @@ def _try_load_cached_spine_bundle(
         expected_sha = str(meta.get("output_sha256") or "").casefold()
         if not prefix or not expected_sha:
             return None
+        if sha256_file(bundle_path).casefold() != expected_sha:
+            return None
         if orig_export_dir is not None:
             dest_orig = orig_export_dir / prefix
             if not _orig_spine_complete(dest_orig):
@@ -1831,10 +1835,43 @@ def _try_load_cached_spine_bundle(
                     if source_sha256
                     else None
                 )
-                if cached_orig is None or not _copy_orig_spine_files(cached_orig, dest_orig):
-                    return None
-        if sha256_file(bundle_path).casefold() != expected_sha:
-            return None
+                restored_orig = cached_orig is not None and _copy_orig_spine_files(
+                    cached_orig, dest_orig
+                )
+                if not restored_orig:
+                    if (
+                        source_bundle is not None
+                        and source_bundle.is_file()
+                        and unity_version
+                    ):
+                        try:
+                            UnityPy = _unitypy(unity_version)
+                            env = UnityPy.load(source_bundle.read_bytes())
+                            _export_original_spine_assets(env, prefix, dest_orig)
+                        except Exception as exc:
+                            LOGGER.warning(
+                                "spine_bundle_cache_orig_backfill_failed prefix=%s err=%s",
+                                prefix,
+                                exc,
+                            )
+                            return None
+                        if not _orig_spine_complete(dest_orig):
+                            return None
+                        if cached_orig is not None:
+                            _copy_orig_spine_files(dest_orig, cached_orig)
+                        if source_sha256 and not meta.get("source_sha256"):
+                            try:
+                                meta["source_sha256"] = source_sha256.casefold()
+                                tmp_meta = cache_dir / f".{cache_key}.json.tmp"
+                                tmp_meta.write_text(
+                                    json.dumps(meta, indent=2) + "\n",
+                                    encoding="utf-8",
+                                )
+                                os.replace(tmp_meta, meta_path)
+                            except OSError:
+                                pass
+                    else:
+                        return None
         output.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(bundle_path, output)
         now = time.time()
@@ -1876,6 +1913,7 @@ def _store_cached_spine_bundle(
         meta = {
             "cache_version": SPINE_BUNDLE_CACHE_VERSION,
             "prefix": prefix,
+            "source_sha256": str(source_sha256).casefold(),
             "source_crc32": int(result["source_crc32"]),
             "output_crc32": int(result["output_crc32"]),
             "output_sha256": str(result["output_sha256"]).casefold(),
@@ -1916,6 +1954,7 @@ def prune_spine_bundle_cache(
     keep_floor = max(SPINE_BUNDLE_CACHE_MAX_ENTRIES, int(min_entries))
     total_bytes = 0
     referenced_source_shas: set[str] = set()
+    has_legacy_meta_without_src = False
     for idx, meta_path in enumerate(metas):
         bundle_path = meta_path.with_suffix(".bundle")
         entry_bytes = 0
@@ -1933,8 +1972,10 @@ def prune_spine_bundle_cache(
                 src_sha = str(m_data.get("source_sha256") or "").strip().lower()
                 if src_sha:
                     referenced_source_shas.add(src_sha)
+                else:
+                    has_legacy_meta_without_src = True
             except (OSError, json.JSONDecodeError):
-                pass
+                has_legacy_meta_without_src = True
             continue
         for candidate in (meta_path, bundle_path):
             try:
@@ -1944,7 +1985,7 @@ def prune_spine_bundle_cache(
                 pass
     # Also prune orphan orig/<source_sha256>/ subdirectories not referenced by surviving entries
     orig_root = target_dir / "orig"
-    if orig_root.is_dir():
+    if orig_root.is_dir() and not has_legacy_meta_without_src:
         for child in orig_root.iterdir():
             if child.is_dir() and child.name.lower() not in referenced_source_shas:
                 shutil.rmtree(child, ignore_errors=True)
@@ -2040,6 +2081,8 @@ def prepare_spine_native_patches(
                 output,
                 orig_export_dir,
                 source_sha256=source_sha256,
+                source_bundle=source,
+                unity_version=contract.unity_version,
             )
             if cached is not None:
                 prefix, result = cached
