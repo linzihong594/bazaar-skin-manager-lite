@@ -94,9 +94,9 @@ namespace BazaarSpineTrigger
         private const int PopOutSortingOrderOffset = 2;
 
         private static int _nextStageSlot;
-        internal static volatile bool GlobalPauseOverride;
         internal static float LastStepMs;
         internal static float AvgStepMs;
+        internal static float MaxStepMs;
         private static readonly double StopwatchTicksToMs =
             1000.0 / (double)System.Diagnostics.Stopwatch.Frequency;
 
@@ -559,6 +559,10 @@ namespace BazaarSpineTrigger
             float stepMs = (float)((System.Diagnostics.Stopwatch.GetTimestamp() - stepStart) * StopwatchTicksToMs);
             LastStepMs = stepMs;
             AvgStepMs = AvgStepMs <= 0f ? stepMs : (AvgStepMs * 0.85f + stepMs * 0.15f);
+            if (stepMs > MaxStepMs)
+            {
+                MaxStepMs = stepMs;
+            }
         }
 
         private void SyncSorting(bool force)
@@ -667,10 +671,10 @@ namespace BazaarSpineTrigger
                 _popOutGo.layer = hostLayer;
             }
 
-            // Respect F8 instant A/B pause override and temporary in-combat portrait swaps
+            // Respect temporary in-combat portrait swaps (e.g. PortraitSwapSystem)
             Sprite current = _hostSr.sprite;
             bool swappedAway = current != null && !object.ReferenceEquals(current, _origSprite);
-            if (GlobalPauseOverride || swappedAway)
+            if (swappedAway)
             {
                 SetPausedBySwap(true);
                 return;

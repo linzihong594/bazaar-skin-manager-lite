@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Text;
 using BepInEx;
 using BepInEx.Bootstrap;
@@ -12,33 +11,32 @@ using HarmonyLib;
 using Spine.Unity;
 using UnityEngine;
 using UnityEngine.Profiling;
+using UnityEngine.SceneManagement;
 
 namespace BazaarSpineTrigger
 {
     internal static class GlobalPerfDiagnostics
     {
         private const string ProfilerHarmonyId = "bazaar-skin-lite.global-perf-diagnostics";
-        private const float WindowSeconds = 0.5f;
-        private const float HitchThresholdMs = 50f;
-        private const float SevereHitchThresholdMs = 100f;
-        private const float HitchLogCooldownSeconds = 2.0f;
+        private const float AutoStartDelaySeconds = 5.0f;
+        private const float PeriodicReportIntervalSeconds = 60.0f;
+        private const float SceneReportCooldownSeconds = 20.0f;
+        private const float HitchThreshold50Ms = 50f;
+        private const float HitchThreshold80Ms = 80f;
+        private const float HitchThreshold200Ms = 200f;
+        private const float HitchLogCooldownSeconds = 3.0f;
+        private const int MaxHitchLogsPerSession = 120;
         private const int FrameRingSize = 120;
-        private const int MaxPluginRows = 8;
-        private const int MaxMethodRows = 10;
-        private const int MaxHitchHistory = 4;
-
-        private const int VkF8 = 0x77;
-        private const int VkF9 = 0x78;
-        private const int VkF10 = 0x79;
-        private const int VkF11 = 0x7A;
+        private const int MaxTopMethods = 12;
 
         private sealed class PluginBucket
         {
             public string Name;
-            public long WindowTicks;
+            public long IntervalTicks;
+            public long TotalTicks;
             public long LastFrameTicks;
-            public long WindowPeakFrameTicks;
-            public int WindowCalls;
+            public long IntervalPeakFrameTicks;
+            public int IntervalCalls;
             public float LastMsPerSec;
             public float LastPeakFrameMs;
             public float LastCallsPerSec;
@@ -48,20 +46,13 @@ namespace BazaarSpineTrigger
         {
             public PluginBucket Bucket;
             public string DisplayName;
-            public long WindowTicks;
-            public long WindowMaxTicks;
+            public long IntervalTicks;
+            public long IntervalMaxCallTicks;
             public long LastFrameTicks;
-            public int WindowCalls;
+            public int IntervalCalls;
             public float LastMsPerSec;
             public float LastMaxCallMs;
             public int LastCallsPerSec;
-        }
-
-        private sealed class HitchRecord
-        {
-            public string TimeText;
-            public float FrameMs;
-            public string Summary;
         }
 
         private static readonly string[] TargetMethodNames =
@@ -69,13 +60,14 @@ namespace BazaarSpineTrigger
 
         private static GlobalPerfDiagnosticsBehaviour _host;
         private static Harmony _profilerHarmony;
+        private static bool _autoStartPending;
+        private static float _autoStartAt;
         private static bool _deepProfilingEnabled;
-        private static bool _hudVisible;
         private static int _patchedMethodCount;
         private static int _discoveredPluginCount;
         private static int _skippedMethodCount;
-        private static string _statusMessage = "Press F10 to enable deep per-plugin profiling.";
-        private static float _statusUntil;
+        private static int _hitchLogCount;
+        private static string _activeSceneName = "unknown";
 
         private static readonly List<PluginBucket> Buckets = new List<PluginBucket>();
         private static readonly Dictionary<string, PluginBucket> BucketsByName =
@@ -85,68 +77,34 @@ namespace BazaarSpineTrigger
             new Dictionary<IntPtr, MethodSlot>();
 
         private static readonly List<PluginBucket> RankedBuckets = new List<PluginBucket>();
+        private static readonly List<PluginBucket> HitchBuckets = new List<PluginBucket>();
         private static readonly List<MethodSlot> RankedMethods = new List<MethodSlot>();
-        private static readonly List<HitchRecord> HitchHistory = new List<HitchRecord>();
 
         private static readonly float[] FrameRing = new float[FrameRingSize];
         private static readonly float[] SortScratch = new float[FrameRingSize];
         private static int _frameRingIdx;
         private static int _frameRingCount;
 
-        private static float _windowAccumSec;
-        private static int _windowFrames;
-        private static int _windowHitches50;
-        private static int _windowHitches100;
-        private static float _windowMaxMs;
+        private static float _intervalAccumSec;
+        private static int _intervalFrames;
+        private static int _intervalHitches50;
+        private static int _intervalHitches80;
+        private static int _intervalHitches200;
+        private static int _totalHitches50;
+        private static int _totalHitches80;
+        private static int _totalHitches200;
+        private static float _intervalMaxMs;
         private static float _lastHitchLogTime = -10f;
+        private static float _lastSceneReportTime = -30f;
 
-        private static float _metricFps;
-        private static float _metricAvgMs;
-        private static float _metricP95Ms;
-        private static float _metricMaxMs;
-        private static int _metricHitches50;
-        private static int _metricHitches100;
-
-        private static int _prevGc0;
-        private static int _prevGc1;
-        private static int _prevGc2;
+        private static int _intervalStartGc0;
+        private static int _intervalStartGc1;
+        private static int _intervalStartGc2;
         private static int _framePrevGc0;
         private static int _framePrevGc1;
         private static int _framePrevGc2;
-        private static int _gc0PerSec;
-        private static int _gc1PerSec;
-        private static int _gc2PerSec;
-        private static float _gcMemMb;
-        private static float _unityAllocMb;
-        private static float _unityReservedMb;
-
-        private static bool _prevF8;
-        private static bool _prevF9;
-        private static bool _prevF10;
-        private static bool _prevF11;
-        private static bool _keyApiAvailable = true;
-
-        private static GUIStyle _boxStyle;
-        private static GUIStyle _titleStyle;
-        private static GUIStyle _labelStyle;
-        private static GUIStyle _warnStyle;
-        private static GUIStyle _btnStyle;
-        private static Texture2D _bgTex;
 
         private static readonly double TicksToMs = 1000.0 / (double)Stopwatch.Frequency;
-
-        [DllImport("user32.dll")]
-        private static extern short GetAsyncKeyState(int vKey);
-
-        internal static bool HudVisible
-        {
-            get { return _hudVisible; }
-        }
-
-        internal static bool DeepProfilingEnabled
-        {
-            get { return _deepProfilingEnabled; }
-        }
 
         internal static void Initialize(GameObject owner)
         {
@@ -154,12 +112,28 @@ namespace BazaarSpineTrigger
             {
                 return;
             }
-            _prevGc0 = GC.CollectionCount(0);
-            _prevGc1 = GC.CollectionCount(1);
-            _prevGc2 = GC.CollectionCount(2);
-            _framePrevGc0 = _prevGc0;
-            _framePrevGc1 = _prevGc1;
-            _framePrevGc2 = _prevGc2;
+            int g0 = GC.CollectionCount(0);
+            int g1 = GC.CollectionCount(1);
+            int g2 = GC.CollectionCount(2);
+            _intervalStartGc0 = g0;
+            _intervalStartGc1 = g1;
+            _intervalStartGc2 = g2;
+            _framePrevGc0 = g0;
+            _framePrevGc1 = g1;
+            _framePrevGc2 = g2;
+            _autoStartPending = true;
+            _autoStartAt = Time.unscaledTime + AutoStartDelaySeconds;
+            try
+            {
+                Scene active = SceneManager.GetActiveScene();
+                if (!string.IsNullOrEmpty(active.name))
+                {
+                    _activeSceneName = active.name;
+                }
+            }
+            catch
+            {
+            }
 
             _host = owner.GetComponent<GlobalPerfDiagnosticsBehaviour>();
             if (_host == null)
@@ -169,23 +143,42 @@ namespace BazaarSpineTrigger
             if (Plugin.Log != null)
             {
                 Plugin.Log.LogInfo(
-                    "[PerfDiag] Global diagnostics ready. Hotkeys: F8=LivePortrait Toggle, F9=HUD, F10=Deep Plugin Profiler, F11=Dump Log Snapshot.");
+                    "[PerfDiag] Silent background profiler scheduled (starts in 5s, zero hotkeys, zero HUD).");
+            }
+        }
+
+        internal static void OnSceneLoaded(string sceneName)
+        {
+            if (!string.IsNullOrEmpty(sceneName))
+            {
+                _activeSceneName = sceneName;
+            }
+            if (!_deepProfilingEnabled)
+            {
+                return;
+            }
+            float now = Time.unscaledTime;
+            if (now - _lastSceneReportTime >= SceneReportCooldownSeconds)
+            {
+                _lastSceneReportTime = now;
+                LogReport("SCENE:" + _activeSceneName, true);
             }
         }
 
         internal static void Shutdown()
         {
-            DisableDeepProfiling();
-            if (_bgTex != null)
+            if (_deepProfilingEnabled || _intervalFrames > 0)
             {
-                UnityEngine.Object.Destroy(_bgTex);
-                _bgTex = null;
+                try
+                {
+                    LogReport("SHUTDOWN", true);
+                }
+                catch
+                {
+                }
             }
-            _boxStyle = null;
-            _titleStyle = null;
-            _labelStyle = null;
-            _warnStyle = null;
-            _btnStyle = null;
+            _autoStartPending = false;
+            DisableDeepProfiling();
             if (_host != null)
             {
                 UnityEngine.Object.Destroy(_host);
@@ -195,7 +188,12 @@ namespace BazaarSpineTrigger
 
         internal static void TickFrame()
         {
-            PollHotkeys();
+            float now = Time.unscaledTime;
+            if (_autoStartPending && now >= _autoStartAt)
+            {
+                _autoStartPending = false;
+                EnableDeepProfiling();
+            }
 
             float dtSec = Time.unscaledDeltaTime;
             if (dtSec < 0f || float.IsNaN(dtSec) || float.IsInfinity(dtSec))
@@ -215,19 +213,26 @@ namespace BazaarSpineTrigger
                 _frameRingCount++;
             }
 
-            _windowAccumSec += dtSec;
-            _windowFrames++;
-            if (dtMs > _windowMaxMs)
+            _intervalAccumSec += dtSec;
+            _intervalFrames++;
+            if (dtMs > _intervalMaxMs)
             {
-                _windowMaxMs = dtMs;
+                _intervalMaxMs = dtMs;
             }
-            if (dtMs >= HitchThresholdMs)
+            if (dtMs >= HitchThreshold50Ms)
             {
-                _windowHitches50++;
+                _intervalHitches50++;
+                _totalHitches50++;
             }
-            if (dtMs >= SevereHitchThresholdMs)
+            if (dtMs >= HitchThreshold80Ms)
             {
-                _windowHitches100++;
+                _intervalHitches80++;
+                _totalHitches80++;
+            }
+            if (dtMs >= HitchThreshold200Ms)
+            {
+                _intervalHitches200++;
+                _totalHitches200++;
             }
 
             int g0 = GC.CollectionCount(0);
@@ -242,16 +247,21 @@ namespace BazaarSpineTrigger
 
             if (_deepProfilingEnabled)
             {
-                if (dtMs >= HitchThresholdMs)
+                if (dtMs >= HitchThreshold80Ms &&
+                    _hitchLogCount < MaxHitchLogsPerSession &&
+                    now - _lastHitchLogTime >= HitchLogCooldownSeconds)
                 {
-                    RecordHitch(dtMs, dg0, dg1, dg2);
+                    _lastHitchLogTime = now;
+                    _hitchLogCount++;
+                    LogHitch(dtMs, dg0, dg1, dg2);
                 }
+
                 for (int i = 0; i < Buckets.Count; i++)
                 {
                     PluginBucket b = Buckets[i];
-                    if (b.LastFrameTicks > b.WindowPeakFrameTicks)
+                    if (b.LastFrameTicks > b.IntervalPeakFrameTicks)
                     {
-                        b.WindowPeakFrameTicks = b.LastFrameTicks;
+                        b.IntervalPeakFrameTicks = b.LastFrameTicks;
                     }
                     b.LastFrameTicks = 0L;
                 }
@@ -261,90 +271,9 @@ namespace BazaarSpineTrigger
                 }
             }
 
-            if (_windowAccumSec >= WindowSeconds)
+            if (_intervalAccumSec >= PeriodicReportIntervalSeconds)
             {
-                RefreshWindowStats(_windowAccumSec, g0, g1, g2);
-            }
-        }
-
-        private static bool IsKeyDownEdge(int vKey, ref bool prevState)
-        {
-            if (!_keyApiAvailable)
-            {
-                return false;
-            }
-            try
-            {
-                bool down = (GetAsyncKeyState(vKey) & 0x8000) != 0;
-                bool edge = down && !prevState;
-                prevState = down;
-                return edge;
-            }
-            catch
-            {
-                _keyApiAvailable = false;
-                return false;
-            }
-        }
-
-        private static void PollHotkeys()
-        {
-            if (!Application.isFocused)
-            {
-                _prevF8 = false;
-                _prevF9 = false;
-                _prevF10 = false;
-                _prevF11 = false;
-                return;
-            }
-            if (IsKeyDownEdge(VkF8, ref _prevF8))
-            {
-                ToggleLivePortraitPause();
-            }
-            if (IsKeyDownEdge(VkF9, ref _prevF9))
-            {
-                _hudVisible = !_hudVisible;
-            }
-            if (IsKeyDownEdge(VkF10, ref _prevF10))
-            {
-                ToggleDeepProfiling();
-            }
-            if (IsKeyDownEdge(VkF11, ref _prevF11))
-            {
-                DumpSnapshotToLog();
-            }
-        }
-
-        private static void SetStatus(string msg)
-        {
-            _statusMessage = msg;
-            _statusUntil = Time.unscaledTime + 6.0f;
-        }
-
-        internal static void ToggleLivePortraitPause()
-        {
-            bool next = !LiveSpinePortraitDriver.GlobalPauseOverride;
-            LiveSpinePortraitDriver.GlobalPauseOverride = next;
-            string msg = next
-                ? "LiveSpinePortrait PAUSED (F8 to resume)"
-                : "LiveSpinePortrait RESUMED (F8 to pause)";
-            SetStatus(msg);
-            if (Plugin.Log != null)
-            {
-                Plugin.Log.LogInfo("[PerfDiag] " + msg);
-            }
-        }
-
-        internal static void ToggleDeepProfiling()
-        {
-            if (_deepProfilingEnabled)
-            {
-                DisableDeepProfiling();
-                SetStatus("Deep profiler OFF (unpatched cleanly).");
-            }
-            else
-            {
-                EnableDeepProfiling();
+                LogReport("PERIODIC SUMMARY", false);
             }
         }
 
@@ -398,8 +327,8 @@ namespace BazaarSpineTrigger
             Slots.Clear();
             SlotsByHandle.Clear();
             RankedBuckets.Clear();
+            HitchBuckets.Clear();
             RankedMethods.Clear();
-            HitchHistory.Clear();
             _patchedMethodCount = 0;
             _discoveredPluginCount = 0;
             _skippedMethodCount = 0;
@@ -440,14 +369,14 @@ namespace BazaarSpineTrigger
                 }
             }
 
-            // Also capture helper assemblies placed under BepInEx/plugins
             try
             {
                 string pluginRoot = Paths.PluginPath;
                 if (!string.IsNullOrEmpty(pluginRoot))
                 {
-                    string normRoot = Path.GetFullPath(pluginRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                        + Path.DirectorySeparatorChar;
+                    string normRoot = Path.GetFullPath(pluginRoot).TrimEnd(
+                        Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) +
+                        Path.DirectorySeparatorChar;
                     Assembly[] loaded = AppDomain.CurrentDomain.GetAssemblies();
                     for (int i = 0; i < loaded.Length; i++)
                     {
@@ -538,7 +467,6 @@ namespace BazaarSpineTrigger
                     {
                         continue;
                     }
-                    // Strictly skip self/diagnostic types to prevent recursion
                     if (type == typeof(Plugin) || type == typeof(GlobalPerfDiagnosticsBehaviour))
                     {
                         continue;
@@ -587,18 +515,24 @@ namespace BazaarSpineTrigger
             }
 
             _deepProfilingEnabled = true;
-            _windowAccumSec = 0f;
-            _windowFrames = 0;
-            string status = string.Format(
-                CultureInfo.InvariantCulture,
-                "Deep hook ON: {0} plugin asm(s), {1} method(s) (skip {2}).",
-                _discoveredPluginCount,
-                _patchedMethodCount,
-                _skippedMethodCount);
-            SetStatus(status);
+            _intervalAccumSec = 0f;
+            _intervalFrames = 0;
+            _intervalMaxMs = 0f;
+            _intervalHitches50 = 0;
+            _intervalHitches80 = 0;
+            _intervalHitches200 = 0;
+            _intervalStartGc0 = GC.CollectionCount(0);
+            _intervalStartGc1 = GC.CollectionCount(1);
+            _intervalStartGc2 = GC.CollectionCount(2);
+
             if (Plugin.Log != null)
             {
-                Plugin.Log.LogInfo("[PerfDiag] " + status);
+                Plugin.Log.LogInfo(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "[PerfDiag] Background profiler active: {0} plugin asm(s), {1} method(s) patched (skip {2}).",
+                    _discoveredPluginCount,
+                    _patchedMethodCount,
+                    _skippedMethodCount));
             }
         }
 
@@ -642,99 +576,24 @@ namespace BazaarSpineTrigger
             {
                 return;
             }
-            slot.WindowTicks += elapsed;
+            slot.IntervalTicks += elapsed;
             slot.LastFrameTicks += elapsed;
-            if (elapsed > slot.WindowMaxTicks)
+            if (elapsed > slot.IntervalMaxCallTicks)
             {
-                slot.WindowMaxTicks = elapsed;
+                slot.IntervalMaxCallTicks = elapsed;
             }
-            slot.WindowCalls++;
+            slot.IntervalCalls++;
 
             PluginBucket b = slot.Bucket;
-            b.WindowTicks += elapsed;
+            b.IntervalTicks += elapsed;
+            b.TotalTicks += elapsed;
             b.LastFrameTicks += elapsed;
-            b.WindowCalls++;
+            b.IntervalCalls++;
         }
 
-        private static void RecordHitch(float frameMs, int dg0, int dg1, int dg2)
+        private static int CompareBucketsByLastFrameDesc(PluginBucket a, PluginBucket b)
         {
-            PluginBucket topBucket = null;
-            long topBucketTicks = 0L;
-            for (int i = 0; i < Buckets.Count; i++)
-            {
-                PluginBucket b = Buckets[i];
-                if (b.LastFrameTicks > topBucketTicks)
-                {
-                    topBucketTicks = b.LastFrameTicks;
-                    topBucket = b;
-                }
-            }
-            MethodSlot topMethod = null;
-            long topMethodTicks = 0L;
-            for (int i = 0; i < Slots.Count; i++)
-            {
-                MethodSlot s = Slots[i];
-                if (s.LastFrameTicks > topMethodTicks)
-                {
-                    topMethodTicks = s.LastFrameTicks;
-                    topMethod = s;
-                }
-            }
-
-            string summary;
-            if (topMethod != null && topMethodTicks > 0L)
-            {
-                summary = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "{0} ({1:F1}ms) | GC +{2}/{3}/{4}",
-                    topMethod.DisplayName,
-                    topMethodTicks * TicksToMs,
-                    dg0,
-                    dg1,
-                    dg2);
-            }
-            else if (topBucket != null && topBucketTicks > 0L)
-            {
-                summary = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "{0} ({1:F1}ms) | GC +{2}/{3}/{4}",
-                    topBucket.Name,
-                    topBucketTicks * TicksToMs,
-                    dg0,
-                    dg1,
-                    dg2);
-            }
-            else
-            {
-                summary = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "Engine/GPU/Native (LivePort {0:F2}ms) | GC +{1}/{2}/{3}",
-                    LiveSpinePortraitDriver.LastStepMs,
-                    dg0,
-                    dg1,
-                    dg2);
-            }
-
-            HitchRecord rec = new HitchRecord();
-            rec.TimeText = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
-            rec.FrameMs = frameMs;
-            rec.Summary = summary;
-            HitchHistory.Insert(0, rec);
-            while (HitchHistory.Count > MaxHitchHistory)
-            {
-                HitchHistory.RemoveAt(HitchHistory.Count - 1);
-            }
-
-            float now = Time.unscaledTime;
-            if (Plugin.Log != null && now - _lastHitchLogTime >= HitchLogCooldownSeconds)
-            {
-                _lastHitchLogTime = now;
-                Plugin.Log.LogWarning(string.Format(
-                    CultureInfo.InvariantCulture,
-                    "[PerfDiag] HITCH {0:F1}ms -> {1}",
-                    frameMs,
-                    summary));
-            }
+            return b.LastFrameTicks.CompareTo(a.LastFrameTicks);
         }
 
         private static int CompareBucketsDesc(PluginBucket a, PluginBucket b)
@@ -747,96 +606,80 @@ namespace BazaarSpineTrigger
             return b.LastMsPerSec.CompareTo(a.LastMsPerSec);
         }
 
-        private static void RefreshWindowStats(float winSec, int g0, int g1, int g2)
+        private static void LogHitch(float frameMs, int dg0, int dg1, int dg2)
         {
-            if (winSec <= 0.001f)
+            if (Plugin.Log == null)
             {
-                winSec = WindowSeconds;
+                return;
             }
-            _metricFps = _windowFrames / winSec;
-            _metricAvgMs = _windowFrames > 0 ? (winSec * 1000f / _windowFrames) : 0f;
-            _metricMaxMs = _windowMaxMs;
-            _metricHitches50 = _windowHitches50;
-            _metricHitches100 = _windowHitches100;
-
-            if (_frameRingCount > 0)
+            HitchBuckets.Clear();
+            for (int i = 0; i < Buckets.Count; i++)
             {
-                for (int i = 0; i < _frameRingCount; i++)
+                if (Buckets[i].LastFrameTicks > 0L)
                 {
-                    SortScratch[i] = FrameRing[i];
+                    HitchBuckets.Add(Buckets[i]);
                 }
-                Array.Sort(SortScratch, 0, _frameRingCount);
-                int p95Idx = (int)((_frameRingCount - 1) * 0.95f);
-                if (p95Idx < 0) p95Idx = 0;
-                if (p95Idx >= _frameRingCount) p95Idx = _frameRingCount - 1;
-                _metricP95Ms = SortScratch[p95Idx];
             }
+            HitchBuckets.Sort(CompareBucketsByLastFrameDesc);
 
-            _gc0PerSec = (int)Math.Round((g0 - _prevGc0) / winSec);
-            _gc1PerSec = (int)Math.Round((g1 - _prevGc1) / winSec);
-            _gc2PerSec = (int)Math.Round((g2 - _prevGc2) / winSec);
-            _prevGc0 = g0;
-            _prevGc1 = g1;
-            _prevGc2 = g2;
-
-            _gcMemMb = GC.GetTotalMemory(false) / (1024f * 1024f);
-            try
+            StringBuilder topPlugins = new StringBuilder(128);
+            int pLimit = Math.Min(3, HitchBuckets.Count);
+            for (int i = 0; i < pLimit; i++)
             {
-                _unityAllocMb = Profiler.GetTotalAllocatedMemoryLong() / (1024f * 1024f);
-                _unityReservedMb = Profiler.GetTotalReservedMemoryLong() / (1024f * 1024f);
-            }
-            catch
-            {
-                _unityAllocMb = 0f;
-                _unityReservedMb = 0f;
-            }
-
-            if (_deepProfilingEnabled)
-            {
-                RankedBuckets.Clear();
-                for (int i = 0; i < Buckets.Count; i++)
+                if (i > 0)
                 {
-                    PluginBucket b = Buckets[i];
-                    b.LastMsPerSec = (float)((b.WindowTicks * TicksToMs) / winSec);
-                    b.LastPeakFrameMs = (float)(b.WindowPeakFrameTicks * TicksToMs);
-                    b.LastCallsPerSec = b.WindowCalls / winSec;
-                    b.WindowTicks = 0L;
-                    b.WindowPeakFrameTicks = 0L;
-                    b.WindowCalls = 0;
-                    if (b.LastCallsPerSec > 0f || b.LastMsPerSec > 0f)
-                    {
-                        RankedBuckets.Add(b);
-                    }
+                    topPlugins.Append(", ");
                 }
-                RankedBuckets.Sort(CompareBucketsDesc);
-
-                RankedMethods.Clear();
-                for (int i = 0; i < Slots.Count; i++)
-                {
-                    MethodSlot s = Slots[i];
-                    s.LastMsPerSec = (float)((s.WindowTicks * TicksToMs) / winSec);
-                    s.LastMaxCallMs = (float)(s.WindowMaxTicks * TicksToMs);
-                    s.LastCallsPerSec = (int)Math.Round(s.WindowCalls / winSec);
-                    s.WindowTicks = 0L;
-                    s.WindowMaxTicks = 0L;
-                    s.WindowCalls = 0;
-                    if (s.LastCallsPerSec > 0 || s.LastMsPerSec > 0f)
-                    {
-                        RankedMethods.Add(s);
-                    }
-                }
-                RankedMethods.Sort(CompareMethodsDesc);
+                topPlugins.AppendFormat(
+                    CultureInfo.InvariantCulture,
+                    "{0}={1:F1}ms",
+                    HitchBuckets[i].Name,
+                    HitchBuckets[i].LastFrameTicks * TicksToMs);
+            }
+            if (topPlugins.Length == 0)
+            {
+                topPlugins.Append("none");
             }
 
-            _windowAccumSec = 0f;
-            _windowFrames = 0;
-            _windowMaxMs = 0f;
-            _windowHitches50 = 0;
-            _windowHitches100 = 0;
+            MethodSlot topMethod = null;
+            long topMethodTicks = 0L;
+            for (int i = 0; i < Slots.Count; i++)
+            {
+                MethodSlot s = Slots[i];
+                if (s.LastFrameTicks > topMethodTicks)
+                {
+                    topMethodTicks = s.LastFrameTicks;
+                    topMethod = s;
+                }
+            }
+
+            string methodText = topMethod != null
+                ? string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{0} ({1:F1}ms)",
+                    topMethod.DisplayName,
+                    topMethodTicks * TicksToMs)
+                : "engine/native/GPU";
+
+            Plugin.Log.LogWarning(string.Format(
+                CultureInfo.InvariantCulture,
+                "[PerfDiag] HITCH {0:F1}ms (scene={1}) | GC=+{2}/{3}/{4} | LivePort={5:F2}ms | TopPlugins={6} | TopMethod={7}",
+                frameMs,
+                _activeSceneName,
+                dg0,
+                dg1,
+                dg2,
+                LiveSpinePortraitDriver.LastStepMs,
+                topPlugins.ToString(),
+                methodText));
         }
 
         private static int CountAllOfType(Type t)
         {
+            if (t == null)
+            {
+                return -1;
+            }
             try
             {
                 UnityEngine.Object[] arr = Resources.FindObjectsOfTypeAll(t);
@@ -848,283 +691,187 @@ namespace BazaarSpineTrigger
             }
         }
 
-        internal static void DumpSnapshotToLog()
+        private static void LogReport(string reason, bool includeObjectCounts)
         {
             if (Plugin.Log == null)
             {
                 return;
             }
-            StringBuilder sb = new StringBuilder(2048);
-            sb.AppendLine("[PerfDiag] ===== GLOBAL PERFORMANCE SNAPSHOT =====");
-            sb.AppendFormat(
-                CultureInfo.InvariantCulture,
-                "FPS={0:F1} Avg={1:F1}ms P95={2:F1}ms Max={3:F1}ms Hitch50={4} Hitch100={5}\n",
-                _metricFps,
-                _metricAvgMs,
-                _metricP95Ms,
-                _metricMaxMs,
-                _metricHitches50,
-                _metricHitches100);
-            sb.AppendFormat(
-                CultureInfo.InvariantCulture,
-                "Memory: GC={0:F1}MB UnityAlloc={1:F1}MB UnityReserved={2:F1}MB GC/s={3}/{4}/{5} GCTotal={6}/{7}/{8}\n",
-                _gcMemMb,
-                _unityAllocMb,
-                _unityReservedMb,
-                _gc0PerSec,
-                _gc1PerSec,
-                _gc2PerSec,
-                _prevGc0,
-                _prevGc1,
-                _prevGc2);
-            sb.AppendFormat(
-                CultureInfo.InvariantCulture,
-                "LiveSpinePortrait: drivers={0} paused={1} last={2:F2}ms avg={3:F2}ms\n",
-                LiveSpinePortraitDriver.ActiveDrivers.Count,
-                LiveSpinePortraitDriver.GlobalPauseOverride,
-                LiveSpinePortraitDriver.LastStepMs,
-                LiveSpinePortraitDriver.AvgStepMs);
-            sb.AppendFormat(
-                CultureInfo.InvariantCulture,
-                "UnityObjects: GameObject={0} Texture2D={1} RenderTexture={2} Mesh={3} AudioClip={4} SkeletonAnimation={5}\n",
-                CountAllOfType(typeof(GameObject)),
-                CountAllOfType(typeof(Texture2D)),
-                CountAllOfType(typeof(RenderTexture)),
-                CountAllOfType(typeof(Mesh)),
-                CountAllOfType(AccessTools.TypeByName("UnityEngine.AudioClip")),
-                CountAllOfType(typeof(SkeletonAnimation)));
-
-            sb.AppendFormat(
-                CultureInfo.InvariantCulture,
-                "DeepProfiler={0} plugins={1} patchedMethods={2} skipped={3}\n",
-                _deepProfilingEnabled,
-                _discoveredPluginCount,
-                _patchedMethodCount,
-                _skippedMethodCount);
-
-            if (RankedBuckets.Count > 0)
+            float winSec = _intervalAccumSec > 0.05f ? _intervalAccumSec : 0.05f;
+            float fps = _intervalFrames / winSec;
+            float avgMs = _intervalFrames > 0 ? (winSec * 1000f / _intervalFrames) : 0f;
+            float p95Ms = 0f;
+            if (_frameRingCount > 0)
             {
-                sb.AppendLine("--- Plugin CPU Ranking (ms/sec) ---");
+                for (int i = 0; i < _frameRingCount; i++)
+                {
+                    SortScratch[i] = FrameRing[i];
+                }
+                Array.Sort(SortScratch, 0, _frameRingCount);
+                int p95Idx = (int)((_frameRingCount - 1) * 0.95f);
+                if (p95Idx < 0) p95Idx = 0;
+                if (p95Idx >= _frameRingCount) p95Idx = _frameRingCount - 1;
+                p95Ms = SortScratch[p95Idx];
+            }
+
+            int g0 = GC.CollectionCount(0);
+            int g1 = GC.CollectionCount(1);
+            int g2 = GC.CollectionCount(2);
+            int dg0 = g0 - _intervalStartGc0;
+            int dg1 = g1 - _intervalStartGc1;
+            int dg2 = g2 - _intervalStartGc2;
+            _intervalStartGc0 = g0;
+            _intervalStartGc1 = g1;
+            _intervalStartGc2 = g2;
+
+            float gcMemMb = GC.GetTotalMemory(false) / (1024f * 1024f);
+            float unityAllocMb = 0f;
+            float unityReservedMb = 0f;
+            try
+            {
+                unityAllocMb = Profiler.GetTotalAllocatedMemoryLong() / (1024f * 1024f);
+                unityReservedMb = Profiler.GetTotalReservedMemoryLong() / (1024f * 1024f);
+            }
+            catch
+            {
+            }
+
+            StringBuilder sb = new StringBuilder(2048);
+            sb.AppendFormat(
+                CultureInfo.InvariantCulture,
+                "[PerfDiag] ===== {0} (win={1:F1}s scene={2}) =====\n",
+                reason,
+                winSec,
+                _activeSceneName);
+            sb.AppendFormat(
+                CultureInfo.InvariantCulture,
+                "FPS={0:F1} Avg={1:F1}ms P95={2:F1}ms Max={3:F1}ms Hitches(50/80/200)={4}/{5}/{6} Total={7}/{8}/{9}\n",
+                fps,
+                avgMs,
+                p95Ms,
+                _intervalMaxMs,
+                _intervalHitches50,
+                _intervalHitches80,
+                _intervalHitches200,
+                _totalHitches50,
+                _totalHitches80,
+                _totalHitches200);
+            sb.AppendFormat(
+                CultureInfo.InvariantCulture,
+                "Mem: GC={0:F1}MB Unity={1:F1}/{2:F1}MB GCDelta={3}/{4}/{5} GCTotal={6}/{7}/{8}\n",
+                gcMemMb,
+                unityAllocMb,
+                unityReservedMb,
+                dg0,
+                dg1,
+                dg2,
+                g0,
+                g1,
+                g2);
+            sb.AppendFormat(
+                CultureInfo.InvariantCulture,
+                "LiveSpinePortrait: drivers={0} last={1:F2}ms avg={2:F2}ms max={3:F2}ms\n",
+                LiveSpinePortraitDriver.ActiveDrivers.Count,
+                LiveSpinePortraitDriver.LastStepMs,
+                LiveSpinePortraitDriver.AvgStepMs,
+                LiveSpinePortraitDriver.MaxStepMs);
+
+            if (includeObjectCounts)
+            {
+                sb.AppendFormat(
+                    CultureInfo.InvariantCulture,
+                    "UnityObjects: GameObject={0} Texture2D={1} RenderTexture={2} Mesh={3} AudioClip={4} SkeletonAnimation={5}\n",
+                    CountAllOfType(typeof(GameObject)),
+                    CountAllOfType(typeof(Texture2D)),
+                    CountAllOfType(typeof(RenderTexture)),
+                    CountAllOfType(typeof(Mesh)),
+                    CountAllOfType(AccessTools.TypeByName("UnityEngine.AudioClip")),
+                    CountAllOfType(typeof(SkeletonAnimation)));
+            }
+
+            if (_deepProfilingEnabled)
+            {
+                RankedBuckets.Clear();
+                for (int i = 0; i < Buckets.Count; i++)
+                {
+                    PluginBucket b = Buckets[i];
+                    b.LastMsPerSec = (float)((b.IntervalTicks * TicksToMs) / winSec);
+                    b.LastPeakFrameMs = (float)(b.IntervalPeakFrameTicks * TicksToMs);
+                    b.LastCallsPerSec = b.IntervalCalls / winSec;
+                    b.IntervalTicks = 0L;
+                    b.IntervalPeakFrameTicks = 0L;
+                    b.IntervalCalls = 0;
+                    if (b.LastCallsPerSec > 0f || b.LastMsPerSec > 0f)
+                    {
+                        RankedBuckets.Add(b);
+                    }
+                }
+                RankedBuckets.Sort(CompareBucketsDesc);
+
+                sb.AppendFormat(
+                    CultureInfo.InvariantCulture,
+                    "--- Plugin CPU Ranking ({0} asm, {1} patched) ---\n",
+                    _discoveredPluginCount,
+                    _patchedMethodCount);
                 for (int i = 0; i < RankedBuckets.Count; i++)
                 {
                     PluginBucket b = RankedBuckets[i];
                     sb.AppendFormat(
                         CultureInfo.InvariantCulture,
-                        "  #{0} {1}: {2:F2} ms/s | peak={3:F2} ms | calls/s={4:F0}\n",
+                        "  #{0} {1}: {2:F2} ms/s | peak={3:F2} ms | calls/s={4:F0} | total={5:F2}s\n",
                         i + 1,
                         b.Name,
                         b.LastMsPerSec,
                         b.LastPeakFrameMs,
-                        b.LastCallsPerSec);
+                        b.LastCallsPerSec,
+                        (b.TotalTicks * TicksToMs) / 1000.0);
                 }
-            }
-            if (RankedMethods.Count > 0)
-            {
-                sb.AppendLine("--- Top 15 Methods (ms/sec) ---");
-                int limit = Math.Min(15, RankedMethods.Count);
-                for (int i = 0; i < limit; i++)
+
+                RankedMethods.Clear();
+                for (int i = 0; i < Slots.Count; i++)
                 {
-                    MethodSlot m = RankedMethods[i];
-                    sb.AppendFormat(
-                        CultureInfo.InvariantCulture,
-                        "  #{0} {1}: {2:F2} ms/s | max={3:F2} ms | calls/s={4}\n",
-                        i + 1,
-                        m.DisplayName,
-                        m.LastMsPerSec,
-                        m.LastMaxCallMs,
-                        m.LastCallsPerSec);
+                    MethodSlot s = Slots[i];
+                    s.LastMsPerSec = (float)((s.IntervalTicks * TicksToMs) / winSec);
+                    s.LastMaxCallMs = (float)(s.IntervalMaxCallTicks * TicksToMs);
+                    s.LastCallsPerSec = (int)Math.Round(s.IntervalCalls / winSec);
+                    s.IntervalTicks = 0L;
+                    s.IntervalMaxCallTicks = 0L;
+                    s.IntervalCalls = 0;
+                    if (s.LastCallsPerSec > 0 || s.LastMsPerSec > 0f)
+                    {
+                        RankedMethods.Add(s);
+                    }
                 }
-            }
-            if (HitchHistory.Count > 0)
-            {
-                sb.AppendLine("--- Recent Hitches (>=50ms) ---");
-                for (int i = 0; i < HitchHistory.Count; i++)
+                RankedMethods.Sort(CompareMethodsDesc);
+
+                int mLimit = Math.Min(MaxTopMethods, RankedMethods.Count);
+                if (mLimit > 0)
                 {
-                    HitchRecord h = HitchHistory[i];
-                    sb.AppendFormat(
-                        CultureInfo.InvariantCulture,
-                        "  [{0}] {1:F1}ms -> {2}\n",
-                        h.TimeText,
-                        h.FrameMs,
-                        h.Summary);
+                    sb.AppendLine("--- Top 12 Methods (ms/s) ---");
+                    for (int i = 0; i < mLimit; i++)
+                    {
+                        MethodSlot m = RankedMethods[i];
+                        sb.AppendFormat(
+                            CultureInfo.InvariantCulture,
+                            "  #{0} {1}: {2:F2} ms/s | max={3:F2} ms | calls/s={4}\n",
+                            i + 1,
+                            m.DisplayName,
+                            m.LastMsPerSec,
+                            m.LastMaxCallMs,
+                            m.LastCallsPerSec);
+                    }
                 }
             }
-            sb.AppendLine("[PerfDiag] ===== END SNAPSHOT =====");
+
+            sb.AppendLine("[PerfDiag] ===== END =====");
             Plugin.Log.LogInfo(sb.ToString());
-            SetStatus("Snapshot dumped to BepInEx\\LogOutput.log (export diagnostics to share).");
-        }
 
-        private static void EnsureStyles()
-        {
-            if (_boxStyle != null)
-            {
-                return;
-            }
-            _bgTex = new Texture2D(1, 1, TextureFormat.RGBA32, false);
-            _bgTex.SetPixel(0, 0, new Color(0.06f, 0.08f, 0.12f, 0.88f));
-            _bgTex.Apply();
-
-            _boxStyle = new GUIStyle(GUI.skin.box);
-            _boxStyle.normal.background = _bgTex;
-            _boxStyle.padding = new RectOffset(10, 10, 8, 8);
-
-            _titleStyle = new GUIStyle(GUI.skin.label);
-            _titleStyle.fontSize = 13;
-            _titleStyle.fontStyle = FontStyle.Bold;
-            _titleStyle.normal.textColor = new Color(0.45f, 0.85f, 1.0f, 1.0f);
-
-            _labelStyle = new GUIStyle(GUI.skin.label);
-            _labelStyle.fontSize = 12;
-            _labelStyle.normal.textColor = new Color(0.92f, 0.94f, 0.97f, 1.0f);
-            _labelStyle.wordWrap = false;
-
-            _warnStyle = new GUIStyle(GUI.skin.label);
-            _warnStyle.fontSize = 12;
-            _warnStyle.normal.textColor = new Color(1.0f, 0.72f, 0.30f, 1.0f);
-            _warnStyle.wordWrap = false;
-
-            _btnStyle = new GUIStyle(GUI.skin.button);
-            _btnStyle.fontSize = 11;
-        }
-
-        internal static void DrawHud()
-        {
-            if (!_hudVisible)
-            {
-                return;
-            }
-            EnsureStyles();
-
-            float width = 540f;
-            float x = Math.Max(10f, Screen.width - width - 12f);
-            float y = 12f;
-
-            GUILayout.BeginArea(new Rect(x, y, width, Screen.height - 24f), _boxStyle);
-            GUILayout.Label(
-                "Bazaar Global Perf Diagnostics  (F9 Hide | F10 Hook | F8 Portrait | F11 Log)",
-                _titleStyle);
-
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button(
-                _deepProfilingEnabled ? "[F10] Deep Hook: ON" : "[F10] Deep Hook: OFF",
-                _btnStyle,
-                GUILayout.Height(22f)))
-            {
-                ToggleDeepProfiling();
-            }
-            if (GUILayout.Button(
-                LiveSpinePortraitDriver.GlobalPauseOverride ? "[F8] LivePortrait: PAUSED" : "[F8] LivePortrait: ON",
-                _btnStyle,
-                GUILayout.Height(22f)))
-            {
-                ToggleLivePortraitPause();
-            }
-            if (GUILayout.Button("[F11] Dump Log", _btnStyle, GUILayout.Height(22f)))
-            {
-                DumpSnapshotToLog();
-            }
-            if (GUILayout.Button("[F9] Hide", _btnStyle, GUILayout.Height(22f), GUILayout.Width(68f)))
-            {
-                _hudVisible = false;
-            }
-            GUILayout.EndHorizontal();
-
-            GUIStyle fpsStyle = (_metricP95Ms >= 35f || _metricMaxMs >= HitchThresholdMs) ? _warnStyle : _labelStyle;
-            GUILayout.Label(string.Format(
-                CultureInfo.InvariantCulture,
-                "FPS: {0:F1}  Avg: {1:F1}ms  P95: {2:F1}ms  Max: {3:F1}ms  Hitch(>50/>100): {4}/{5}",
-                _metricFps,
-                _metricAvgMs,
-                _metricP95Ms,
-                _metricMaxMs,
-                _metricHitches50,
-                _metricHitches100), fpsStyle);
-
-            GUILayout.Label(string.Format(
-                CultureInfo.InvariantCulture,
-                "Mem: GC {0:F0}MB | Unity {1:F0}/{2:F0}MB | GC/s: {3}/{4}/{5} (Total {6}/{7}/{8})",
-                _gcMemMb,
-                _unityAllocMb,
-                _unityReservedMb,
-                _gc0PerSec,
-                _gc1PerSec,
-                _gc2PerSec,
-                _prevGc0,
-                _prevGc1,
-                _prevGc2), _labelStyle);
-
-            GUILayout.Label(string.Format(
-                CultureInfo.InvariantCulture,
-                "LiveSpinePortrait: drivers={0} state={1} last={2:F2}ms avg={3:F2}ms",
-                LiveSpinePortraitDriver.ActiveDrivers.Count,
-                LiveSpinePortraitDriver.GlobalPauseOverride ? "PAUSED" : "ON",
-                LiveSpinePortraitDriver.LastStepMs,
-                LiveSpinePortraitDriver.AvgStepMs), _labelStyle);
-
-            if (_deepProfilingEnabled)
-            {
-                GUILayout.Space(4f);
-                GUILayout.Label(
-                    string.Format(
-                        CultureInfo.InvariantCulture,
-                        "Plugin CPU Ranking ({0} patched methods):",
-                        _patchedMethodCount),
-                    _titleStyle);
-                int bLimit = Math.Min(MaxPluginRows, RankedBuckets.Count);
-                for (int i = 0; i < bLimit; i++)
-                {
-                    PluginBucket b = RankedBuckets[i];
-                    GUIStyle rowStyle = (b.LastMsPerSec >= 30f || b.LastPeakFrameMs >= 20f) ? _warnStyle : _labelStyle;
-                    GUILayout.Label(string.Format(
-                        CultureInfo.InvariantCulture,
-                        " {0}. {1}: {2:F2} ms/s | peak {3:F2} ms | {4:F0} calls/s",
-                        i + 1,
-                        b.Name,
-                        b.LastMsPerSec,
-                        b.LastPeakFrameMs,
-                        b.LastCallsPerSec), rowStyle);
-                }
-
-                GUILayout.Space(4f);
-                GUILayout.Label("Top Methods (ms/s):", _titleStyle);
-                int mLimit = Math.Min(MaxMethodRows, RankedMethods.Count);
-                for (int i = 0; i < mLimit; i++)
-                {
-                    MethodSlot m = RankedMethods[i];
-                    GUIStyle mStyle = (m.LastMsPerSec >= 20f || m.LastMaxCallMs >= 15f) ? _warnStyle : _labelStyle;
-                    GUILayout.Label(string.Format(
-                        CultureInfo.InvariantCulture,
-                        " {0}. {1}: {2:F2} ms/s (max {3:F2} ms)",
-                        i + 1,
-                        m.DisplayName,
-                        m.LastMsPerSec,
-                        m.LastMaxCallMs), mStyle);
-                }
-            }
-
-            if (HitchHistory.Count > 0)
-            {
-                GUILayout.Space(4f);
-                GUILayout.Label("Recent Hitches (>=50ms):", _titleStyle);
-                for (int i = 0; i < HitchHistory.Count; i++)
-                {
-                    HitchRecord h = HitchHistory[i];
-                    GUILayout.Label(string.Format(
-                        CultureInfo.InvariantCulture,
-                        " [{0}] {1:F0}ms -> {2}",
-                        h.TimeText,
-                        h.FrameMs,
-                        h.Summary), _warnStyle);
-                }
-            }
-
-            if (!string.IsNullOrEmpty(_statusMessage) && Time.unscaledTime <= _statusUntil)
-            {
-                GUILayout.Space(4f);
-                GUILayout.Label(_statusMessage, _titleStyle);
-            }
-
-            GUILayout.EndArea();
+            _intervalAccumSec = 0f;
+            _intervalFrames = 0;
+            _intervalMaxMs = 0f;
+            _intervalHitches50 = 0;
+            _intervalHitches80 = 0;
+            _intervalHitches200 = 0;
         }
     }
 
@@ -1133,11 +880,6 @@ namespace BazaarSpineTrigger
         private void Update()
         {
             GlobalPerfDiagnostics.TickFrame();
-        }
-
-        private void OnGUI()
-        {
-            GlobalPerfDiagnostics.DrawHud();
         }
     }
 }

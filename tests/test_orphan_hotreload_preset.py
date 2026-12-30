@@ -210,7 +210,7 @@ class TestBindingPresets(unittest.TestCase):
                     places=1,
                 )
                 self.assertTrue(reloaded.state["lite_settings_dirty"])
-                self.assertEqual(upd.APP_VERSION, "3.2.10")
+                self.assertEqual(upd.APP_VERSION, "3.2.11")
 
 
 class TestV326Fixes(unittest.TestCase):
@@ -477,22 +477,26 @@ class TestV326Fixes(unittest.TestCase):
         opp_cs = (trig_dir / "SpineOpponentRestorer.cs").read_text(encoding="utf-8")
         diag_cs = (trig_dir / "GlobalPerfDiagnostics.cs").read_text(encoding="utf-8")
 
-        self.assertIn('PluginVersion = "1.8.6"', plugin_cs)
+        self.assertIn('PluginVersion = "1.8.7"', plugin_cs)
         self.assertIn("AudioListenerCheckInterval = 2.0f", plugin_cs)
         self.assertIn("GlobalPerfDiagnostics.Initialize", plugin_cs)
+        self.assertIn("GlobalPerfDiagnostics.OnSceneLoaded", plugin_cs)
         self.assertIn("Graphics.ExecuteCommandBuffer", live_cs)
         self.assertIn("GetGPUProjectionMatrix", live_cs)
         self.assertIn("ClearRenderTarget(false, true", live_cs)
         self.assertIn("PlanC CmdBuf", live_cs)
-        self.assertIn("GlobalPauseOverride", live_cs)
+        self.assertIn("MaxStepMs", live_cs)
         self.assertNotIn("AddComponent<Camera>", live_cs)
         self.assertIn("MaxCachedLiveAssets = 2", live_cs)
         self.assertIn("MaxPreloadedDirs = 4", live_cs)
         self.assertIn("MaxCachedOriginalAssets = 4", opp_cs)
         self.assertIn("24L * 1024 * 1024", opp_cs)
         self.assertIn("class GlobalPerfDiagnostics", diag_cs)
-        self.assertIn("GetAsyncKeyState", diag_cs)
         self.assertIn("Chainloader.PluginInfos", diag_cs)
+        self.assertIn("PERIODIC SUMMARY", diag_cs)
+        self.assertIn("[PerfDiag] HITCH", diag_cs)
+        self.assertNotIn("GetAsyncKeyState", diag_cs)
+        self.assertNotIn("DrawHud", diag_cs)
 
     def test_updater_retargets_shortcuts_inside_replaced_block_and_startup_noop_non_win(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
