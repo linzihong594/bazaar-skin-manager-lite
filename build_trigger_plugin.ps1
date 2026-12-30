@@ -8,10 +8,12 @@ if (-not (Test-Path -LiteralPath $csc)) {
 $managed = "D:\Steam\steamapps\common\The Bazaar\TheBazaar_Data\Managed"
 $unityCore = Join-Path $managed "UnityEngine.CoreModule.dll"
 $unityEngine = Join-Path $managed "UnityEngine.dll"
+$unityImgui = Join-Path $managed "UnityEngine.IMGUIModule.dll"
+$unityText = Join-Path $managed "UnityEngine.TextRenderingModule.dll"
 $unitySpriteMask = Join-Path $managed "UnityEngine.SpriteMaskModule.dll"
 $spineCsharp = Join-Path $managed "spine-csharp.dll"
 $spineUnity = Join-Path $managed "spine-unity.dll"
-foreach ($f in @($unityCore, $unityEngine, $unitySpriteMask, $spineCsharp, $spineUnity)) {
+foreach ($f in @($unityCore, $unityEngine, $unityImgui, $unityText, $unitySpriteMask, $spineCsharp, $spineUnity)) {
     if (-not (Test-Path -LiteralPath $f)) {
         throw "Missing Unity/Spine reference DLL: $f"
     }
@@ -53,6 +55,8 @@ $cscArgs = @(
     "/r:$harmonyDll",
     "/r:$unityEngine",
     "/r:$unityCore",
+    "/r:$unityImgui",
+    "/r:$unityText",
     "/r:$unitySpriteMask",
     "/r:$spineCsharp",
     "/r:$spineUnity"
