@@ -18,7 +18,7 @@ namespace BazaarSpineTrigger
     {
         public const string PluginGuid = "bazaar-skin-lite.spine-pvp-trigger";
         public const string PluginName = "Bazaar Spine PvP Trigger";
-        public const string PluginVersion = "1.8.7";
+        public const string PluginVersion = "1.8.8";
 
         internal static BepInEx.Logging.ManualLogSource Log;
         internal static Plugin Instance;
@@ -92,6 +92,7 @@ namespace BazaarSpineTrigger
             if (currentGen != _appliedConfigGeneration)
             {
                 _appliedConfigGeneration = currentGen;
+                GlobalPerfDiagnostics.SyncWithConfig(gameObject);
                 ScenePlacementHelper.ReapplyAllLive();
                 LiveSpinePortraitHelper.ReapplyAllLive();
                 SpineAnimationHelper.PreheatOriginalsAsync();

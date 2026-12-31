@@ -633,7 +633,7 @@ class TestLiteServiceAlignmentFixes(unittest.TestCase):
             self.assertAlmostEqual(res_exp["standing"]["scale"], 5.0, places=3)
 
             import core.updater as updater_mod
-            self.assertEqual(updater_mod.APP_VERSION, "3.2.11")
+            self.assertEqual(updater_mod.APP_VERSION, "3.2.12")
             self.assertEqual(updater_mod.GITHUB_REPO, "linzihong594/bazaar-skin-manager-lite")
 
     def test_r7b_and_r1_prepare_spine_preview_uses_converted_dir_and_scene_metrics(self) -> None:

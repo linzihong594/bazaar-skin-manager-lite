@@ -75,6 +75,7 @@ namespace BazaarSpineTrigger
         private static volatile int _generation;
         private static volatile bool _loadedOnce;
         private static bool _pvpPlayerOnly;
+        private static bool _perfDiagEnabled;
         private static bool _autoNormalizeScenes = true;
         private static bool _livePortraitEnabled = true;
         private static string _origDir = string.Empty;
@@ -173,6 +174,18 @@ namespace BazaarSpineTrigger
                 lock (Sync)
                 {
                     return _pvpPlayerOnly;
+                }
+            }
+        }
+
+        public static bool PerfDiagEnabled
+        {
+            get
+            {
+                ReloadIfNeeded();
+                lock (Sync)
+                {
+                    return _perfDiagEnabled;
                 }
             }
         }
@@ -969,6 +982,7 @@ namespace BazaarSpineTrigger
                 LivePortraitRules.Clear();
                 ActivePrefixes.Clear();
                 _pvpPlayerOnly = false;
+                _perfDiagEnabled = false;
                 _autoNormalizeScenes = true;
                 _livePortraitEnabled = true;
                 _origDir = string.Empty;
@@ -998,6 +1012,10 @@ namespace BazaarSpineTrigger
                             if (string.Equals(key, "@pvp_player_only", StringComparison.OrdinalIgnoreCase))
                             {
                                 _pvpPlayerOnly = ParseBool(val, false);
+                            }
+                            else if (string.Equals(key, "@perf_diag", StringComparison.OrdinalIgnoreCase))
+                            {
+                                _perfDiagEnabled = ParseBool(val, false);
                             }
                             else if (string.Equals(key, "@scene_auto_normalize", StringComparison.OrdinalIgnoreCase))
                             {

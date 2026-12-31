@@ -210,7 +210,7 @@ class TestBindingPresets(unittest.TestCase):
                     places=1,
                 )
                 self.assertTrue(reloaded.state["lite_settings_dirty"])
-                self.assertEqual(upd.APP_VERSION, "3.2.11")
+                self.assertEqual(upd.APP_VERSION, "3.2.12")
 
 
 class TestV326Fixes(unittest.TestCase):
@@ -476,13 +476,15 @@ class TestV326Fixes(unittest.TestCase):
         live_cs = (trig_dir / "LiveSpinePortraitSystem.cs").read_text(encoding="utf-8")
         opp_cs = (trig_dir / "SpineOpponentRestorer.cs").read_text(encoding="utf-8")
         diag_cs = (trig_dir / "GlobalPerfDiagnostics.cs").read_text(encoding="utf-8")
+        cfg_cs = (trig_dir / "TriggerConfig.cs").read_text(encoding="utf-8")
 
-        self.assertIn('PluginVersion = "1.8.7"', plugin_cs)
+        self.assertIn('PluginVersion = "1.8.8"', plugin_cs)
         self.assertIn("AudioListenerCheckInterval = 2.0f", plugin_cs)
         self.assertIn("GlobalPerfDiagnostics.Initialize", plugin_cs)
+        self.assertIn("GlobalPerfDiagnostics.SyncWithConfig", plugin_cs)
         self.assertIn("GlobalPerfDiagnostics.OnSceneLoaded", plugin_cs)
         self.assertIn("Graphics.ExecuteCommandBuffer", live_cs)
-        self.assertIn("GetGPUProjectionMatrix", live_cs)
+        self.assertIn("GetGPUProjectionMatrix(StageOrthoProj, false)", live_cs)
         self.assertIn("ClearRenderTarget(false, true", live_cs)
         self.assertIn("PlanC CmdBuf", live_cs)
         self.assertIn("MaxStepMs", live_cs)
@@ -492,11 +494,63 @@ class TestV326Fixes(unittest.TestCase):
         self.assertIn("MaxCachedOriginalAssets = 4", opp_cs)
         self.assertIn("24L * 1024 * 1024", opp_cs)
         self.assertIn("class GlobalPerfDiagnostics", diag_cs)
+        self.assertIn("SyncWithConfig", diag_cs)
+        self.assertIn("TriggerConfig.PerfDiagEnabled", diag_cs)
         self.assertIn("Chainloader.PluginInfos", diag_cs)
         self.assertIn("PERIODIC SUMMARY", diag_cs)
         self.assertIn("[PerfDiag] HITCH", diag_cs)
         self.assertNotIn("GetAsyncKeyState", diag_cs)
         self.assertNotIn("DrawHud", diag_cs)
+        self.assertIn("PerfDiagEnabled", cfg_cs)
+        self.assertIn('"@perf_diag"', cfg_cs)
+
+    def test_configure_runtime_mods_root_raises_ui_rescan_seconds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game_dir = root / "game"
+            cfg_dir = game_dir / "BepInEx" / "config"
+            cfg_dir.mkdir(parents=True)
+            mods_dir = root / "mods"
+            mods_dir.mkdir()
+            game = bsm.GameInstall(
+                game_dir=game_dir,
+                manifest=None,
+                build_id="1",
+                complete=True,
+            )
+            cfg_path = cfg_dir / bsm.RUNTIME_CONFIG_FILENAME
+            with patch.object(bsm, "mods_root", return_value=mods_dir):
+                # 1. Fresh config defaults to UiRescanSeconds = 10
+                bsm.configure_runtime_mods_root(game)
+                self.assertIn("UiRescanSeconds = 10", cfg_path.read_text(encoding="utf-8"))
+
+                # 2. Legacy UiRescanSeconds = 2 upgrades to 10
+                cfg_path.write_text(
+                    "[General]\nEnabled = true\nModsRoot = old\nUiRescanSeconds = 2\n",
+                    encoding="utf-8",
+                )
+                bsm.configure_runtime_mods_root(game)
+                text = cfg_path.read_text(encoding="utf-8")
+                self.assertIn("UiRescanSeconds = 10", text)
+                self.assertNotIn("UiRescanSeconds = 2\n", text)
+
+                # 3. Missing UiRescanSeconds is appended as 10
+                cfg_path.write_text(
+                    "[General]\nEnabled = true\nModsRoot = old",
+                    encoding="utf-8",
+                )
+                bsm.configure_runtime_mods_root(game)
+                text = cfg_path.read_text(encoding="utf-8")
+                self.assertIn("UiRescanSeconds = 10", text)
+
+                # 4. Custom user value > 2 is preserved
+                cfg_path.write_text(
+                    "[General]\nEnabled = true\nModsRoot = old\nUiRescanSeconds = 15\n",
+                    encoding="utf-8",
+                )
+                bsm.configure_runtime_mods_root(game)
+                text = cfg_path.read_text(encoding="utf-8")
+                self.assertIn("UiRescanSeconds = 15", text)
 
     def test_updater_retargets_shortcuts_inside_replaced_block_and_startup_noop_non_win(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

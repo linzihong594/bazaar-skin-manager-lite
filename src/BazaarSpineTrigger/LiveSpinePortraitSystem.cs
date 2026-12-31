@@ -528,7 +528,7 @@ namespace BazaarSpineTrigger
                 _spineGo.transform.localPosition,
                 Quaternion.identity,
                 _spineGo.transform.localScale);
-            Matrix4x4 gpuProj = GL.GetGPUProjectionMatrix(StageOrthoProj, true);
+            Matrix4x4 gpuProj = GL.GetGPUProjectionMatrix(StageOrthoProj, false);
 
             _cmd.Clear();
             _cmd.SetRenderTarget(_renderTexture);

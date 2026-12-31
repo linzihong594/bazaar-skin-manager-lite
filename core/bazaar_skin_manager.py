@@ -389,12 +389,26 @@ def configure_runtime_mods_root(game: "GameInstall") -> Path:
         else:
             separator = "" if text.endswith(("\n", "\r")) else "\n"
             text += f"{separator}\n[General]\nModsRoot = {root_value}\n"
+        rescan_pattern = re.compile(
+            r"(?im)^UiRescanSeconds\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*$"
+        )
+        rescan_match = rescan_pattern.search(text)
+        if rescan_match:
+            try:
+                cur_rescan = float(rescan_match.group(1))
+            except ValueError:
+                cur_rescan = 0.0
+            if cur_rescan <= 2.0:
+                text = rescan_pattern.sub("UiRescanSeconds = 10", text, count=1)
+        else:
+            separator = "" if text.endswith(("\n", "\r")) else "\n"
+            text += f"{separator}UiRescanSeconds = 10\n"
     else:
         text = (
             "[General]\n\n"
             "Enabled = true\n"
             f"ModsRoot = {root_value}\n"
-            "UiRescanSeconds = 2\n"
+            "UiRescanSeconds = 10\n"
         )
     atomic_write_text(config_path, text)
     return config_path

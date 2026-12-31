@@ -108,6 +108,19 @@ namespace BazaarSpineTrigger
 
         internal static void Initialize(GameObject owner)
         {
+            SyncWithConfig(owner);
+        }
+
+        internal static void SyncWithConfig(GameObject owner)
+        {
+            if (!TriggerConfig.PerfDiagEnabled)
+            {
+                if (_host != null || _deepProfilingEnabled || _autoStartPending)
+                {
+                    Shutdown();
+                }
+                return;
+            }
             if (owner == null || _host != null)
             {
                 return;
@@ -143,7 +156,7 @@ namespace BazaarSpineTrigger
             if (Plugin.Log != null)
             {
                 Plugin.Log.LogInfo(
-                    "[PerfDiag] Silent background profiler scheduled (starts in 5s, zero hotkeys, zero HUD).");
+                    "[PerfDiag] Silent background profiler scheduled (enabled via @perf_diag=1, starts in 5s).");
             }
         }
 
